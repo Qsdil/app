@@ -406,7 +406,8 @@ async def verify_single_email(email: str, user: dict = Depends(get_current_user)
     # Import verification logic
     from email_verifier import verify_email_address
     
-    result = await verify_email_address(email)
+    use_proxy = user.get('use_proxy', False)
+    result = await verify_email_address(email, use_proxy=use_proxy)
     
     # Deduct credit
     await db.users.update_one({"id": user['id']}, {"$inc": {"credits": -1}})
