@@ -318,7 +318,7 @@ async def login(login_data: UserLogin, background_tasks: BackgroundTasks):
 
 @api_router.get("/auth/me")
 async def get_me(user: dict = Depends(get_current_user)):
-    return {"id": user['id'], "email": user['email'], "credits": user['credits'], "role": user['role'], "api_key": user.get('api_key')}
+    return {"id": user['id'], "email": user['email'], "credits": user['credits'], "role": user['role'], "api_key": user.get('api_key'), "use_proxy": user.get('use_proxy', False)}
 
 @api_router.post("/auth/generate-api-key")
 async def generate_api_key_route(user: dict = Depends(get_current_user)):
