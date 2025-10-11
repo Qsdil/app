@@ -1,0 +1,205 @@
+"""RQ Worker for processing email verification and finder jobs"""
+import asyncio
+import csv
+import io
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+from dotenv import load_dotenv
+from pathlib import Path
+from datetime import datetime, timezone
+import logging
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+logger = logging.getLogger(__name__)
+
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+async def process_verification_job_async(job_id: str):
+    """Process bulk email verification job"""
+    from email_verifier import verify_email_address
+    
+    job = await db.verification_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        logger.error(f"Job {job_id} not found")
+        return
+    
+    # Update status to processing
+    await db.verification_jobs.update_one(
+        {"id": job_id},
+        {"$set": {"status": "processing"}}
+    )
+    
+    try:
+        # Parse input CSV
+        csv_data = job['input_data']
+        reader = list(csv.DictReader(io.StringIO(csv_data)))
+        
+        # Find email field
+        email_field = next((f for f in reader[0].keys() if f.lower().strip() == 'email'), None)
+        if not email_field:
+            raise ValueError("No 'email' field found in CSV")
+        
+        results = []
+        total = len(reader)
+        
+        for i, row in enumerate(reader, start=1):
+            email = (row.get(email_field) or '').strip()
+            
+            if not email:
+                result = {
+                    **row,
+                    "status": "invalid",
+                    "reason": "empty_email",
+                    "is_free_mail": False,
+                    "is_catch_all": False,
+                    "provider": None
+                }
+            else:
+                verification = await verify_email_address(email)
+                result = {**row, **verification}
+            
+            results.append(result)
+            
+            # Update progress
+            progress = int((i / total) * 100)
+            await db.verification_jobs.update_one(
+                {"id": job_id},
+                {"$set": {"progress": progress}}
+            )
+            
+            # Save to ledger
+            if email:
+                await db.ledger.insert_one({
+                    "id": str(uuid.uuid4()),
+                    "user_id": job['user_id'],
+                    "email": email,
+                    "domain": email.split('@')[1] if '@' in email else '',
+                    "verified": result['status'] == 'valid',
+                    "is_free_mail": result.get('is_free_mail', False),
+                    "is_catch_all": result.get('is_catch_all', False),
+                    "provider": result.get('provider'),
+                    "created_at": datetime.now(timezone.utc).isoformat()
+                })
+        
+        # Deduct credits
+        await db.users.update_one(
+            {"id": job['user_id']},
+            {"$inc": {"credits": -total}}
+        )
+        
+        # Update job with results
+        await db.verification_jobs.update_one(
+            {"id": job_id},
+            {
+                "$set": {
+                    "status": "completed",
+                    "progress": 100,
+                    "result_data": results,
+                    "completed_at": datetime.now(timezone.utc).isoformat()
+                }
+            }
+        )
+        
+        logger.info(f"Verification job {job_id} completed successfully")
+        
+    except Exception as e:
+        logger.error(f"Error processing verification job {job_id}: {str(e)}")
+        await db.verification_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "failed", "progress": 0}}
+        )
+
+def process_verification_job(job_id: str):
+    """Sync wrapper for async verification job processing"""
+    import uuid
+    asyncio.run(process_verification_job_async(job_id))
+
+async def process_finder_job_async(job_id: str):
+    """Process bulk email finder job"""
+    from email_finder import find_email
+    
+    job = await db.finder_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        logger.error(f"Job {job_id} not found")
+        return
+    
+    # Update status to processing
+    await db.finder_jobs.update_one(
+        {"id": job_id},
+        {"$set": {"status": "processing"}}
+    )
+    
+    try:
+        # Parse input CSV
+        csv_data = job['input_data']
+        reader = list(csv.DictReader(io.StringIO(csv_data)))
+        
+        results = []
+        total = len(reader)
+        total_credits_used = 0
+        
+        for i, row in enumerate(reader, start=1):
+            first_name = row.get('first_name', '').strip()
+            last_name = row.get('last_name', '').strip()
+            domain = row.get('domain', '').strip()
+            
+            if not first_name or not last_name or not domain:
+                result = {
+                    **row,
+                    "found": False,
+                    "email": None,
+                    "pattern": None,
+                    "status": "invalid_input"
+                }
+                results.append(result)
+                continue
+            
+            finder_result = await find_email(first_name, last_name, domain)
+            result = {**row, **finder_result}
+            results.append(result)
+            
+            total_credits_used += finder_result.get('attempts', 1)
+            
+            # Update progress
+            progress = int((i / total) * 100)
+            await db.finder_jobs.update_one(
+                {"id": job_id},
+                {"$set": {"progress": progress}}
+            )
+        
+        # Deduct credits
+        await db.users.update_one(
+            {"id": job['user_id']},
+            {"$inc": {"credits": -total_credits_used}}
+        )
+        
+        # Update job with results
+        await db.finder_jobs.update_one(
+            {"id": job_id},
+            {
+                "$set": {
+                    "status": "completed",
+                    "progress": 100,
+                    "result_data": results,
+                    "completed_at": datetime.now(timezone.utc).isoformat()
+                }
+            }
+        )
+        
+        logger.info(f"Finder job {job_id} completed successfully")
+        
+    except Exception as e:
+        logger.error(f"Error processing finder job {job_id}: {str(e)}")
+        await db.finder_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "failed", "progress": 0}}
+        )
+
+def process_finder_job(job_id: str):
+    """Sync wrapper for async finder job processing"""
+    import uuid
+    asyncio.run(process_finder_job_async(job_id))

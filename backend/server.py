@@ -1,15 +1,26 @@
-from fastapi import FastAPI, APIRouter
-from dotenv import load_dotenv
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, File, UploadFile, BackgroundTasks, Header
+from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, ConfigDict, EmailStr
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from dotenv import load_dotenv
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
 import uuid
-from datetime import datetime, timezone
-
+import jwt
+import bcrypt
+import random
+import string
+import secrets
+import io
+import csv
+import json
+from rq import Queue
+from redis import Redis
+import asyncio
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -19,54 +30,697 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+# Redis and RQ setup
+redis_conn = Redis(host='localhost', port=6379, db=0)
+queue = Queue('email_tasks', connection=redis_conn)
 
-# Create a router with the /api prefix
+# JWT Settings
+JWT_SECRET = os.environ.get('JWT_SECRET', secrets.token_urlsafe(32))
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRATION_HOURS = 24
+
+# Email Settings
+SMTP_EMAIL = os.environ.get('SMTP_EMAIL', 'sashadhagle@gmail.com')
+SMTP_PASSWORD = os.environ.get('SMTP_PASSWORD', 'dibphfyezwffocsa')
+SMTP_NAME = os.environ.get('SMTP_NAME', 'EmailVerifier')
+
+# PayPal Settings
+PAYPAL_MODE = os.environ.get('PAYPAL_MODE', 'sandbox')
+PAYPAL_CLIENT_ID = os.environ.get('PAYPAL_CLIENT_ID', '')
+PAYPAL_CLIENT_SECRET = os.environ.get('PAYPAL_CLIENT_SECRET', '')
+
+app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
-
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
+# Models
+class User(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    email: EmailStr
+    password_hash: str
+    role: str = "user"  # user, superadmin
+    credits: int = 20  # First signup gets 20 credits
+    api_key: Optional[str] = None
+    is_verified: bool = False
+    otp_code: Optional[str] = None
+    otp_expires: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
+class OTPVerify(BaseModel):
+    email: EmailStr
+    otp: str
+
+class Transaction(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    type: str  # credit_purchase, refund
+    amount: float
+    credits: int
+    status: str  # pending, completed, failed
+    payment_provider: str  # paypal, btc, eth, xrp
+    transaction_id: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Plan(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    price: float
+    credits: int
+    is_active: bool = True
+
+class VerificationJob(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    type: str  # single, bulk
+    status: str  # pending, processing, completed, failed, cancelled
+    progress: int = 0
+    total_count: int = 0
+    input_data: Optional[str] = None
+    result_data: Optional[List[Dict]] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    completed_at: Optional[datetime] = None
+
+class FinderJob(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    type: str  # single, bulk
+    status: str  # pending, processing, completed, failed, cancelled
+    progress: int = 0
+    total_count: int = 0
+    input_data: Optional[str] = None
+    result_data: Optional[List[Dict]] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    completed_at: Optional[datetime] = None
+
+class LedgerEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    email: str
+    domain: str
+    pattern: Optional[str] = None
+    verified: bool
+    is_free_mail: bool = False
+    is_catch_all: bool = False
+    provider: Optional[str] = None  # gsuite, outlook, yahoo, aol, zoho, custom
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class SEOSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = "seo_config"
+    meta_title: str = "Email Verifier & Finder - Verify & Find Emails Instantly"
+    meta_description: str = "Professional email verification and finder tool. Verify email addresses, find email patterns, and ensure deliverability with our advanced verification system."
+    meta_keywords: str = "email verifier, email finder, email validation, bulk email verification"
+    og_image: str = ""
+    og_url: str = ""
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class PaymentProvider(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    type: str  # fiat, crypto
+    is_active: bool = True
+    config: Dict[str, Any] = {}
+
+class FinderCombination(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    pattern: str
+    is_active: bool = True
+    order: int = 0
+
+# Helper Functions
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+def verify_password(password: str, hashed: str) -> bool:
+    return bcrypt.checkpw(password.encode(), hashed.encode())
+
+def create_jwt_token(user_id: str, email: str) -> str:
+    payload = {
+        "user_id": user_id,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRATION_HOURS)
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def decode_jwt_token(token: str) -> dict:
+    try:
+        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+async def get_current_user(authorization: str = Header(None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    token = authorization.split(" ")[1]
+    payload = decode_jwt_token(token)
+    user = await db.users.find_one({"id": payload["user_id"]}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+async def get_superadmin(authorization: str = Header(None)) -> dict:
+    user = await get_current_user(authorization)
+    if user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="Superadmin access required")
+    return user
+
+def generate_otp() -> str:
+    return ''.join(random.choices(string.digits, k=6))
+
+def generate_api_key() -> str:
+    return f"ev_{secrets.token_urlsafe(32)}"
+
+async def send_email(to_email: str, subject: str, body: str):
+    """Send email using Gmail SMTP"""
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
     
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+    try:
+        msg = MIMEMultipart()
+        msg['From'] = f"{SMTP_NAME} <{SMTP_EMAIL}>"
+        msg['To'] = to_email
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'html'))
+        
+        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server.starttls()
+        server.login(SMTP_EMAIL, SMTP_PASSWORD)
+        server.send_message(msg)
+        server.quit()
+        return True
+    except Exception as e:
+        logging.error(f"Email sending failed: {str(e)}")
+        return False
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
+# Auth Routes
+@api_router.post("/auth/signup")
+async def signup(user_data: UserCreate, background_tasks: BackgroundTasks):
+    existing = await db.users.find_one({"email": user_data.email}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
     
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
+    otp = generate_otp()
+    otp_expires = datetime.now(timezone.utc) + timedelta(minutes=10)
     
-    return status_checks
+    user = User(
+        email=user_data.email,
+        password_hash=hash_password(user_data.password),
+        otp_code=otp,
+        otp_expires=otp_expires
+    )
+    
+    doc = user.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    doc['otp_expires'] = doc['otp_expires'].isoformat()
+    await db.users.insert_one(doc)
+    
+    # Send OTP email
+    background_tasks.add_task(
+        send_email,
+        user_data.email,
+        "Verify Your Email - OTP Code",
+        f"""<html><body><h2>Welcome to EmailVerifier!</h2>
+        <p>Your OTP code is: <strong>{otp}</strong></p>
+        <p>This code expires in 10 minutes.</p></body></html>"""
+    )
+    
+    return {"message": "User created. Please verify your email with the OTP sent.", "email": user_data.email}
 
-# Include the router in the main app
+@api_router.post("/auth/verify-otp")
+async def verify_otp(otp_data: OTPVerify):
+    user = await db.users.find_one({"email": otp_data.email}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    if user.get('is_verified'):
+        raise HTTPException(status_code=400, detail="Email already verified")
+    
+    if not user.get('otp_code') or user['otp_code'] != otp_data.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP")
+    
+    otp_expires = datetime.fromisoformat(user['otp_expires'])
+    if datetime.now(timezone.utc) > otp_expires:
+        raise HTTPException(status_code=400, detail="OTP expired")
+    
+    await db.users.update_one(
+        {"email": otp_data.email},
+        {"$set": {"is_verified": True, "otp_code": None, "otp_expires": None}}
+    )
+    
+    token = create_jwt_token(user['id'], user['email'])
+    return {"message": "Email verified successfully", "token": token, "user": {"id": user['id'], "email": user['email'], "credits": user['credits'], "role": user['role']}}
+
+@api_router.post("/auth/login")
+async def login(login_data: UserLogin, background_tasks: BackgroundTasks):
+    user = await db.users.find_one({"email": login_data.email}, {"_id": 0})
+    if not user or not verify_password(login_data.password, user['password_hash']):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    if not user.get('is_verified'):
+        # Resend OTP
+        otp = generate_otp()
+        otp_expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+        await db.users.update_one(
+            {"email": login_data.email},
+            {"$set": {"otp_code": otp, "otp_expires": otp_expires.isoformat()}}
+        )
+        background_tasks.add_task(
+            send_email,
+            login_data.email,
+            "Verify Your Email - OTP Code",
+            f"""<html><body><h2>Verify Your Email</h2>
+            <p>Your OTP code is: <strong>{otp}</strong></p>
+            <p>This code expires in 10 minutes.</p></body></html>"""
+        )
+        return {"message": "Please verify your email first. OTP sent.", "requires_verification": True, "email": login_data.email}
+    
+    token = create_jwt_token(user['id'], user['email'])
+    return {"token": token, "user": {"id": user['id'], "email": user['email'], "credits": user['credits'], "role": user['role']}}
+
+@api_router.get("/auth/me")
+async def get_me(user: dict = Depends(get_current_user)):
+    return {"id": user['id'], "email": user['email'], "credits": user['credits'], "role": user['role'], "api_key": user.get('api_key')}
+
+@api_router.post("/auth/generate-api-key")
+async def generate_api_key_route(user: dict = Depends(get_current_user)):
+    api_key = generate_api_key()
+    await db.users.update_one({"id": user['id']}, {"$set": {"api_key": api_key}})
+    return {"api_key": api_key}
+
+# Plans Routes
+@api_router.get("/plans")
+async def get_plans():
+    plans = await db.plans.find({"is_active": True}, {"_id": 0}).to_list(100)
+    if not plans:
+        # Initialize default plans
+        default_plans = [
+            {"id": str(uuid.uuid4()), "name": "Starter", "price": 5.0, "credits": 1000, "is_active": True},
+            {"id": str(uuid.uuid4()), "name": "Professional", "price": 10.0, "credits": 1500, "is_active": True},
+            {"id": str(uuid.uuid4()), "name": "Business", "price": 25.0, "credits": 5000, "is_active": True}
+        ]
+        await db.plans.insert_many(default_plans)
+        plans = default_plans
+    return plans
+
+# Payment Routes
+@api_router.post("/payments/create-order")
+async def create_payment_order(plan_id: str, user: dict = Depends(get_current_user)):
+    plan = await db.plans.find_one({"id": plan_id}, {"_id": 0})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    # Create transaction record
+    transaction = Transaction(
+        user_id=user['id'],
+        type="credit_purchase",
+        amount=plan['price'],
+        credits=plan['credits'],
+        status="pending",
+        payment_provider="paypal"
+    )
+    doc = transaction.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.transactions.insert_one(doc)
+    
+    # For now, return order details - PayPal integration would be handled on frontend
+    return {
+        "order_id": transaction.id,
+        "amount": plan['price'],
+        "credits": plan['credits'],
+        "payment_provider": "paypal"
+    }
+
+@api_router.post("/payments/complete")
+async def complete_payment(order_id: str, transaction_id: str, user: dict = Depends(get_current_user)):
+    transaction = await db.transactions.find_one({"id": order_id, "user_id": user['id']}, {"_id": 0})
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    
+    if transaction['status'] != "pending":
+        raise HTTPException(status_code=400, detail="Transaction already processed")
+    
+    # Update transaction
+    await db.transactions.update_one(
+        {"id": order_id},
+        {"$set": {"status": "completed", "transaction_id": transaction_id}}
+    )
+    
+    # Add credits to user
+    await db.users.update_one(
+        {"id": user['id']},
+        {"$inc": {"credits": transaction['credits']}}
+    )
+    
+    return {"message": "Payment completed successfully", "credits_added": transaction['credits']}
+
+# Single Email Verifier
+@api_router.post("/verify/single")
+async def verify_single_email(email: str, user: dict = Depends(get_current_user)):
+    if user['credits'] < 1:
+        raise HTTPException(status_code=400, detail="Insufficient credits")
+    
+    # Import verification logic
+    from email_verifier import verify_email_address
+    
+    result = await verify_email_address(email)
+    
+    # Deduct credit
+    await db.users.update_one({"id": user['id']}, {"$inc": {"credits": -1}})
+    
+    # Save to ledger
+    ledger_entry = LedgerEntry(
+        user_id=user['id'],
+        email=email,
+        domain=email.split('@')[1] if '@' in email else '',
+        verified=result['status'] == 'valid',
+        is_free_mail=result.get('is_free_mail', False),
+        is_catch_all=result.get('is_catch_all', False),
+        provider=result.get('provider')
+    )
+    doc = ledger_entry.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.ledger.insert_one(doc)
+    
+    return result
+
+# Bulk Email Verifier
+@api_router.post("/verify/bulk")
+async def verify_bulk_emails(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    content = await file.read()
+    csv_data = content.decode('utf-8')
+    reader = list(csv.DictReader(io.StringIO(csv_data)))
+    
+    if not reader:
+        raise HTTPException(status_code=400, detail="Empty CSV file")
+    
+    if len(reader) > 1000:
+        raise HTTPException(status_code=400, detail="Maximum 1000 emails per upload")
+    
+    if user['credits'] < len(reader):
+        raise HTTPException(status_code=400, detail=f"Insufficient credits. Need {len(reader)}, have {user['credits']}")
+    
+    # Create job
+    job = VerificationJob(
+        user_id=user['id'],
+        type="bulk",
+        status="pending",
+        total_count=len(reader),
+        input_data=csv_data
+    )
+    doc = job.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.verification_jobs.insert_one(doc)
+    
+    # Queue job for processing
+    queue.enqueue('worker.process_verification_job', job.id)
+    
+    return {"job_id": job.id, "status": "pending", "total_count": len(reader)}
+
+@api_router.get("/verify/job/{job_id}")
+async def get_verification_job(job_id: str, user: dict = Depends(get_current_user)):
+    job = await db.verification_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+@api_router.get("/verify/job/{job_id}/download")
+async def download_verification_results(job_id: str, filter_type: str = "all", user: dict = Depends(get_current_user)):
+    job = await db.verification_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
+    if not job or job['status'] != 'completed':
+        raise HTTPException(status_code=404, detail="Job not found or not completed")
+    
+    results = job.get('result_data', [])
+    
+    if filter_type == "valid":
+        filtered = [r for r in results if r['status'] == 'valid']
+    elif filter_type == "risky":
+        filtered = [r for r in results if r['status'] == 'risky']
+    elif filter_type == "risky_invalid":
+        filtered = [r for r in results if r['status'] in ('risky', 'invalid')]
+    else:
+        filtered = results
+    
+    output = io.StringIO()
+    if filtered:
+        writer = csv.DictWriter(output, fieldnames=filtered[0].keys())
+        writer.writeheader()
+        writer.writerows(filtered)
+    
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=verified-{filter_type}-{job_id}.csv"}
+    )
+
+# Single Email Finder
+@api_router.post("/finder/single")
+async def find_single_email(first_name: str, last_name: str, domain: str, user: dict = Depends(get_current_user)):
+    if user['credits'] < 1:
+        raise HTTPException(status_code=400, detail="Insufficient credits")
+    
+    from email_finder import find_email
+    
+    result = await find_email(first_name, last_name, domain)
+    
+    # Deduct credits based on attempts
+    credits_used = result.get('attempts', 1)
+    await db.users.update_one({"id": user['id']}, {"$inc": {"credits": -credits_used}})
+    
+    # Save successful pattern
+    if result.get('found'):
+        await db.ledger.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user['id'],
+            "email": result['email'],
+            "domain": domain,
+            "pattern": result['pattern'],
+            "verified": True,
+            "is_free_mail": result.get('is_free_mail', False),
+            "is_catch_all": result.get('is_catch_all', False),
+            "provider": result.get('provider'),
+            "created_at": datetime.now(timezone.utc).isoformat()
+        })
+    
+    return result
+
+# Bulk Email Finder
+@api_router.post("/finder/bulk")
+async def find_bulk_emails(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    content = await file.read()
+    csv_data = content.decode('utf-8')
+    reader = list(csv.DictReader(io.StringIO(csv_data)))
+    
+    if not reader:
+        raise HTTPException(status_code=400, detail="Empty CSV file")
+    
+    if len(reader) > 1000:
+        raise HTTPException(status_code=400, detail="Maximum 1000 records per upload")
+    
+    # Create job
+    job = FinderJob(
+        user_id=user['id'],
+        type="bulk",
+        status="pending",
+        total_count=len(reader),
+        input_data=csv_data
+    )
+    doc = job.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.finder_jobs.insert_one(doc)
+    
+    # Queue job
+    queue.enqueue('worker.process_finder_job', job.id)
+    
+    return {"job_id": job.id, "status": "pending", "total_count": len(reader)}
+
+@api_router.get("/finder/job/{job_id}")
+async def get_finder_job(job_id: str, user: dict = Depends(get_current_user)):
+    job = await db.finder_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+@api_router.get("/finder/job/{job_id}/download")
+async def download_finder_results(job_id: str, user: dict = Depends(get_current_user)):
+    job = await db.finder_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
+    if not job or job['status'] != 'completed':
+        raise HTTPException(status_code=404, detail="Job not found or not completed")
+    
+    results = job.get('result_data', [])
+    
+    output = io.StringIO()
+    if results:
+        writer = csv.DictWriter(output, fieldnames=results[0].keys())
+        writer.writeheader()
+        writer.writerows(results)
+    
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=found-emails-{job_id}.csv"}
+    )
+
+# Template Downloads
+@api_router.get("/templates/verifier")
+async def download_verifier_template():
+    template = "email\ntest@example.com\nuser@domain.com\n"
+    return StreamingResponse(
+        io.BytesIO(template.encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=verifier-template.csv"}
+    )
+
+@api_router.get("/templates/finder")
+async def download_finder_template():
+    template = "first_name,last_name,domain\nJohn,Doe,example.com\nJane,Smith,company.com\n"
+    return StreamingResponse(
+        io.BytesIO(template.encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=finder-template.csv"}
+    )
+
+# SuperAdmin Routes
+@api_router.get("/admin/seo")
+async def get_seo_settings(user: dict = Depends(get_superadmin)):
+    settings = await db.seo_settings.find_one({"id": "seo_config"}, {"_id": 0})
+    if not settings:
+        default_settings = SEOSettings().model_dump()
+        default_settings['updated_at'] = default_settings['updated_at'].isoformat()
+        await db.seo_settings.insert_one(default_settings)
+        return default_settings
+    return settings
+
+@api_router.put("/admin/seo")
+async def update_seo_settings(settings: SEOSettings, user: dict = Depends(get_superadmin)):
+    doc = settings.model_dump()
+    doc['updated_at'] = datetime.now(timezone.utc).isoformat()
+    await db.seo_settings.update_one(
+        {"id": "seo_config"},
+        {"$set": doc},
+        upsert=True
+    )
+    return {"message": "SEO settings updated successfully"}
+
+@api_router.get("/admin/plans")
+async def admin_get_plans(user: dict = Depends(get_superadmin)):
+    plans = await db.plans.find({}, {"_id": 0}).to_list(100)
+    return plans
+
+@api_router.post("/admin/plans")
+async def admin_create_plan(plan: Plan, user: dict = Depends(get_superadmin)):
+    doc = plan.model_dump()
+    await db.plans.insert_one(doc)
+    return {"message": "Plan created successfully", "plan_id": plan.id}
+
+@api_router.put("/admin/plans/{plan_id}")
+async def admin_update_plan(plan_id: str, plan: Plan, user: dict = Depends(get_superadmin)):
+    doc = plan.model_dump()
+    await db.plans.update_one({"id": plan_id}, {"$set": doc})
+    return {"message": "Plan updated successfully"}
+
+@api_router.get("/admin/payment-providers")
+async def get_payment_providers(user: dict = Depends(get_superadmin)):
+    providers = await db.payment_providers.find({}, {"_id": 0}).to_list(100)
+    if not providers:
+        # Initialize default providers
+        default_providers = [
+            {"id": str(uuid.uuid4()), "name": "PayPal", "type": "fiat", "is_active": True, "config": {}},
+            {"id": str(uuid.uuid4()), "name": "Bitcoin", "type": "crypto", "is_active": True, "config": {}},
+            {"id": str(uuid.uuid4()), "name": "Ethereum", "type": "crypto", "is_active": True, "config": {}},
+            {"id": str(uuid.uuid4()), "name": "XRP", "type": "crypto", "is_active": True, "config": {}}
+        ]
+        await db.payment_providers.insert_many(default_providers)
+        providers = default_providers
+    return providers
+
+@api_router.post("/admin/payment-providers")
+async def add_payment_provider(provider: PaymentProvider, user: dict = Depends(get_superadmin)):
+    doc = provider.model_dump()
+    await db.payment_providers.insert_one(doc)
+    return {"message": "Payment provider added successfully"}
+
+@api_router.get("/admin/finder-combinations")
+async def get_finder_combinations(user: dict = Depends(get_superadmin)):
+    combinations = await db.finder_combinations.find({}, {"_id": 0}).sort("order", 1).to_list(100)
+    if not combinations:
+        # Initialize default combinations
+        default_combinations = [
+            {"id": str(uuid.uuid4()), "pattern": "first.last@domain", "is_active": True, "order": 1},
+            {"id": str(uuid.uuid4()), "pattern": "first@domain", "is_active": True, "order": 2},
+            {"id": str(uuid.uuid4()), "pattern": "last@domain", "is_active": True, "order": 3},
+            {"id": str(uuid.uuid4()), "pattern": "flast@domain", "is_active": True, "order": 4},
+            {"id": str(uuid.uuid4()), "pattern": "lfirst@domain", "is_active": True, "order": 5},
+            {"id": str(uuid.uuid4()), "pattern": "f.last@domain", "is_active": True, "order": 6},
+            {"id": str(uuid.uuid4()), "pattern": "l.first@domain", "is_active": True, "order": 7}
+        ]
+        await db.finder_combinations.insert_many(default_combinations)
+        combinations = default_combinations
+    return combinations
+
+@api_router.post("/admin/finder-combinations")
+async def add_finder_combination(combination: FinderCombination, user: dict = Depends(get_superadmin)):
+    doc = combination.model_dump()
+    await db.finder_combinations.insert_one(doc)
+    return {"message": "Finder combination added successfully"}
+
+@api_router.put("/admin/finder-combinations/{combo_id}")
+async def update_finder_combination(combo_id: str, combination: FinderCombination, user: dict = Depends(get_superadmin)):
+    doc = combination.model_dump()
+    await db.finder_combinations.update_one({"id": combo_id}, {"$set": doc})
+    return {"message": "Finder combination updated successfully"}
+
+@api_router.get("/admin/stats")
+async def get_admin_stats(user: dict = Depends(get_superadmin)):
+    total_users = await db.users.count_documents({})
+    total_verifications = await db.verification_jobs.count_documents({})
+    total_findings = await db.finder_jobs.count_documents({})
+    total_revenue = await db.transactions.aggregate([
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
+    ]).to_list(1)
+    
+    revenue = total_revenue[0]['total'] if total_revenue else 0
+    
+    return {
+        "total_users": total_users,
+        "total_verifications": total_verifications,
+        "total_findings": total_findings,
+        "total_revenue": revenue
+    }
+
+# User History
+@api_router.get("/user/history")
+async def get_user_history(user: dict = Depends(get_current_user)):
+    verifications = await db.verification_jobs.find({"user_id": user['id']}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    findings = await db.finder_jobs.find({"user_id": user['id']}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    transactions = await db.transactions.find({"user_id": user['id']}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    
+    return {
+        "verifications": verifications,
+        "findings": findings,
+        "transactions": transactions
+    }
+
 app.include_router(api_router)
 
 app.add_middleware(
@@ -77,7 +731,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
