@@ -167,7 +167,7 @@ async def process_finder_job_async(job_id: str):
                 results.append(result)
                 continue
             
-            finder_result = await find_email(first_name, last_name, domain)
+            finder_result = await find_email(first_name, last_name, domain, use_proxy=use_proxy)
             result = {**row, **finder_result}
             results.append(result)
             
