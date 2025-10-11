@@ -326,6 +326,11 @@ async def generate_api_key_route(user: dict = Depends(get_current_user)):
     await db.users.update_one({"id": user['id']}, {"$set": {"api_key": api_key}})
     return {"api_key": api_key}
 
+@api_router.put("/auth/proxy-preference")
+async def update_proxy_preference(use_proxy: bool, user: dict = Depends(get_current_user)):
+    await db.users.update_one({"id": user['id']}, {"$set": {"use_proxy": use_proxy}})
+    return {"message": "Proxy preference updated", "use_proxy": use_proxy}
+
 # Plans Routes
 @api_router.get("/plans")
 async def get_plans():
