@@ -28,6 +28,10 @@ async def process_verification_job_async(job_id: str):
         logger.error(f"Job {job_id} not found")
         return
     
+    # Get user's proxy preference
+    user = await db.users.find_one({"id": job['user_id']}, {"_id": 0})
+    use_proxy = user.get('use_proxy', False) if user else False
+    
     # Update status to processing
     await db.verification_jobs.update_one(
         {"id": job_id},
