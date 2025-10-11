@@ -41,8 +41,15 @@ def generate_email_combinations(first_name: str, last_name: str, domain: str) ->
     
     return unique_combinations
 
-async def find_email(first_name: str, last_name: str, domain: str) -> Dict:
-    """Find and verify email address using pattern matching"""
+async def find_email(first_name: str, last_name: str, domain: str, use_proxy: bool = False) -> Dict:
+    """Find and verify email address using pattern matching
+    
+    Args:
+        first_name: First name
+        last_name: Last name
+        domain: Domain name
+        use_proxy: Whether to use proxy for verification (default: False)
+    """
     combinations = generate_email_combinations(first_name, last_name, domain)
     
     result = {
@@ -55,14 +62,15 @@ async def find_email(first_name: str, last_name: str, domain: str) -> Dict:
         "attempts": 0,
         "is_free_mail": False,
         "is_catch_all": False,
-        "provider": None
+        "provider": None,
+        "used_proxy": use_proxy
     }
     
     for email in combinations:
         result["attempts"] += 1
         logger.info(f"Trying email: {email}")
         
-        verification = await verify_email_address(email)
+        verification = await verify_email_address(email, use_proxy=use_proxy)
         
         if verification["status"] == "valid":
             result["found"] = True
