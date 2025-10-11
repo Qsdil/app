@@ -1,6 +1,6 @@
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
-import { Mail, Home, Shield, Search, Key, CreditCard, FileCheck, BarChart3 } from 'lucide-react';
+import { Mail, Home, Shield, Search, Key, CreditCard, FileCheck, BarChart3, Settings } from 'lucide-react';
 
 export default function Layout({ children }) {
   const navigate = useNavigate();
