@@ -64,7 +64,7 @@ async def process_verification_job_async(job_id: str):
                     "provider": None
                 }
             else:
-                verification = await verify_email_address(email)
+                verification = await verify_email_address(email, use_proxy=use_proxy)
                 result = {**row, **verification}
             
             results.append(result)
