@@ -10,6 +10,7 @@ import SingleFinder from './pages/SingleFinder';
 import BulkFinder from './pages/BulkFinder';
 import ApiKeys from './pages/ApiKeys';
 import Payments from './pages/Payments';
+import Settings from './pages/Settings';
 import AdminPanel from './pages/AdminPanel';
 import { Toaster } from '@/components/ui/sonner';
 
