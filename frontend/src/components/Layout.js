@@ -15,6 +15,7 @@ export default function Layout({ children }) {
     { path: '/finder/bulk', label: 'Bulk Finder', icon: Search },
     { path: '/api-keys', label: 'API Keys', icon: Key },
     { path: '/payments', label: 'Buy Credits', icon: CreditCard },
+    { path: '/settings', label: 'Settings', icon: Settings },
   ];
 
   if (user.role === 'superadmin') {
