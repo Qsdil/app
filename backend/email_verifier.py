@@ -102,6 +102,15 @@ async def verify_email_address(email: str, use_proxy: bool = False) -> Dict:
             result["provider"] = "customsmtp"
     
     # SMTP verification
+    # Note: Proxy support for SMTP is complex and requires SOCKS proxy
+    # For now, we always use direct connection as most proxies don't support SMTP
+    # In production, use commercial SMTP proxy services or VPN
+    
+    if use_proxy:
+        logger.info(f"Proxy requested for {email}, but SMTP proxying not implemented. Using direct connection.")
+        # In production, implement SOCKS proxy support here
+        # or use a commercial email verification API that supports proxies
+    
     try:
         # Test for catch-all domain
         server = smtplib.SMTP(timeout=10)
