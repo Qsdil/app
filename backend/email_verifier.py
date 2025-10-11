@@ -36,15 +36,21 @@ def get_random_proxy():
     """Get a random proxy from the pool"""
     return random.choice(FREE_PROXIES)
 
-async def verify_email_address(email: str) -> Dict:
-    """Verify a single email address"""
+async def verify_email_address(email: str, use_proxy: bool = False) -> Dict:
+    """Verify a single email address
+    
+    Args:
+        email: Email address to verify
+        use_proxy: Whether to use proxy for verification (default: False, uses user's IP)
+    """
     result = {
         "email": email,
         "status": "invalid",
         "reason": "unknown",
         "is_free_mail": False,
         "is_catch_all": False,
-        "provider": None
+        "provider": None,
+        "used_proxy": use_proxy
     }
     
     # Syntax validation
