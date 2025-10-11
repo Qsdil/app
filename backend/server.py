@@ -506,7 +506,8 @@ async def find_single_email(first_name: str, last_name: str, domain: str, user: 
     
     from email_finder import find_email
     
-    result = await find_email(first_name, last_name, domain)
+    use_proxy = user.get('use_proxy', False)
+    result = await find_email(first_name, last_name, domain, use_proxy=use_proxy)
     
     # Deduct credits based on attempts
     credits_used = result.get('attempts', 1)
