@@ -64,6 +64,7 @@ class User(BaseModel):
     is_verified: bool = False
     otp_code: Optional[str] = None
     otp_expires: Optional[datetime] = None
+    use_proxy: bool = False  # Whether to use proxy for email verification
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class UserCreate(BaseModel):
