@@ -54,7 +54,7 @@ All endpoints require Bearer token authentication (except public endpoints)
 
 ### Services Running
 - Backend: http://0.0.0.0:8001 (mapped to /api)
-- Frontend: https://verifymail-2.preview.emergentagent.com
+- Frontend: https://payment-gateway-144.preview.emergentagent.com
 - MongoDB: localhost:27017
 - Redis: localhost:6379
 - RQ Worker: Background processing
