@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { API } from '../App';
 import { Button } from '@/components/ui/button';
@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
-import { Shield, Settings, DollarSign, BarChart3, Mail } from 'lucide-react';
+import { Shield, Settings, DollarSign, BarChart3, Mail, Plus, Edit, Trash2, Eye, EyeOff } from 'lucide-react';
 import Layout from '../components/Layout';
 
 export default function AdminPanel() {
@@ -19,6 +19,16 @@ export default function AdminPanel() {
   const [paymentProviders, setPaymentProviders] = useState([]);
   const [combinations, setCombinations] = useState([]);
   const [loading, setLoading] = useState(false);
+
+  // Plan management states
+  const [showPlanModal, setShowPlanModal] = useState(false);
+  const [editingPlan, setEditingPlan] = useState(null);
+  const [planForm, setPlanForm] = useState({
+    name: '',
+    price: '',
+    credits: '',
+    is_active: true
+  });
 
   useEffect(() => {
     fetchStats();
@@ -101,6 +111,100 @@ export default function AdminPanel() {
       toast.error('Failed to update SEO settings');
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Plan Management Functions
+  const openCreatePlanModal = () => {
+    setPlanForm({ name: '', price: '', credits: '', is_active: true });
+    setEditingPlan(null);
+    setShowPlanModal(true);
+  };
+
+  const openEditPlanModal = (plan) => {
+    setPlanForm({
+      name: plan.name,
+      price: plan.price.toString(),
+      credits: plan.credits.toString(),
+      is_active: plan.is_active
+    });
+    setEditingPlan(plan);
+    setShowPlanModal(true);
+  };
+
+  const closePlanModal = () => {
+    setShowPlanModal(false);
+    setPlanForm({ name: '', price: '', credits: '', is_active: true });
+    setEditingPlan(null);
+  };
+
+  const handleSavePlan = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+
+    const planData = {
+      id: editingPlan?.id || `plan_${Date.now()}`,
+      name: planForm.name,
+      price: parseFloat(planForm.price),
+      credits: parseInt(planForm.credits),
+      is_active: planForm.is_active
+    };
+
+    try {
+      const token = localStorage.getItem('token');
+      
+      if (editingPlan) {
+        // Update existing plan
+        await axios.put(`${API}/admin/plans/${editingPlan.id}`, planData, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        toast.success('Plan updated successfully!');
+      } else {
+        // Create new plan
+        await axios.post(`${API}/admin/plans`, planData, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        toast.success('Plan created successfully!');
+      }
+
+      fetchPlans();
+      closePlanModal();
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to save plan');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeletePlan = async (planId, planName) => {
+    if (!window.confirm(`Are you sure you want to delete the "${planName}" plan? This action cannot be undone.`)) {
+      return;
+    }
+
+    try {
+      const token = localStorage.getItem('token');
+      await axios.delete(`${API}/admin/plans/${planId}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      toast.success('Plan deleted successfully!');
+      fetchPlans();
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to delete plan');
+    }
+  };
+
+  const handleTogglePlanStatus = async (plan) => {
+    const updatedPlan = { ...plan, is_active: !plan.is_active };
+    
+    try {
+      const token = localStorage.getItem('token');
+      await axios.put(`${API}/admin/plans/${plan.id}`, updatedPlan, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      toast.success(`Plan ${updatedPlan.is_active ? 'activated' : 'deactivated'} successfully!`);
+      fetchPlans();
+    } catch (error) {
+      toast.error('Failed to update plan status');
     }
   };
 
@@ -230,24 +334,64 @@ export default function AdminPanel() {
                 </Card>
               </TabsContent>
 
-              {/* Plans Tab */}
+              {/* Plans Tab with Full Management */}
               <TabsContent value="plans" className="space-y-4">
+                <div className="flex justify-between items-center mb-4">
+                  <h3 className="text-lg font-semibold">Manage Pricing Plans</h3>
+                  <Button onClick={openCreatePlanModal} data-testid="create-plan-btn">
+                    <Plus className="w-4 h-4 mr-2" />
+                    Create New Plan
+                  </Button>
+                </div>
+
                 <div className="grid md:grid-cols-3 gap-4">
                   {plans.map((plan) => (
-                    <Card key={plan.id} data-testid={`admin-plan-${plan.name}`}>
+                    <Card key={plan.id} data-testid={`admin-plan-${plan.name}`} className="relative">
                       <CardHeader>
                         <CardTitle className="flex items-center justify-between">
                           <span>{plan.name}</span>
-                          <Badge variant={plan.is_active ? 'success' : 'secondary'}>
+                          <Badge variant={plan.is_active ? 'default' : 'secondary'}>
                             {plan.is_active ? 'Active' : 'Inactive'}
                           </Badge>
                         </CardTitle>
                       </CardHeader>
                       <CardContent>
-                        <div className="space-y-2 text-sm">
+                        <div className="space-y-2 text-sm mb-4">
                           <p><strong>Price:</strong> ${plan.price.toFixed(2)}</p>
                           <p><strong>Credits:</strong> {plan.credits.toLocaleString()}</p>
                           <p><strong>Per Credit:</strong> ${(plan.price / plan.credits).toFixed(4)}</p>
+                        </div>
+                        
+                        <div className="flex gap-2 flex-wrap">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openEditPlanModal(plan)}
+                            data-testid={`edit-plan-${plan.name}`}
+                          >
+                            <Edit className="w-3 h-3 mr-1" />
+                            Edit
+                          </Button>
+                          
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleTogglePlanStatus(plan)}
+                            data-testid={`toggle-plan-${plan.name}`}
+                          >
+                            {plan.is_active ? <EyeOff className="w-3 h-3 mr-1" /> : <Eye className="w-3 h-3 mr-1" />}
+                            {plan.is_active ? 'Deactivate' : 'Activate'}
+                          </Button>
+                          
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => handleDeletePlan(plan.id, plan.name)}
+                            data-testid={`delete-plan-${plan.name}`}
+                          >
+                            <Trash2 className="w-3 h-3 mr-1" />
+                            Delete
+                          </Button>
                         </div>
                       </CardContent>
                     </Card>
@@ -263,7 +407,7 @@ export default function AdminPanel() {
                       <CardHeader>
                         <CardTitle className="flex items-center justify-between">
                           <span>{provider.name}</span>
-                          <Badge variant={provider.is_active ? 'success' : 'secondary'}>
+                          <Badge variant={provider.is_active ? 'default' : 'secondary'}>
                             {provider.is_active ? 'Active' : 'Inactive'}
                           </Badge>
                         </CardTitle>
@@ -275,11 +419,8 @@ export default function AdminPanel() {
                 <Card>
                   <CardContent className="p-6">
                     <p className="text-sm text-gray-600">
-                      To add new payment providers (Stripe, Razorpay, other cryptocurrencies), use the API:
+                      Payment providers are configured via environment variables and API. Razorpay integration is now active!
                     </p>
-                    <code className="block mt-2 p-3 bg-gray-100 rounded text-xs">
-                      POST /api/admin/payment-providers
-                    </code>
                   </CardContent>
                 </Card>
               </TabsContent>
@@ -292,7 +433,7 @@ export default function AdminPanel() {
                       <CardHeader>
                         <CardTitle className="flex items-center justify-between text-base">
                           <span>#{combo.order} {combo.pattern}</span>
-                          <Badge variant={combo.is_active ? 'success' : 'secondary'}>
+                          <Badge variant={combo.is_active ? 'default' : 'secondary'}>
                             {combo.is_active ? 'Active' : 'Inactive'}
                           </Badge>
                         </CardTitle>
@@ -315,6 +456,79 @@ export default function AdminPanel() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Plan Create/Edit Modal */}
+      {showPlanModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <Card className="w-full max-w-md">
+            <CardHeader>
+              <CardTitle>{editingPlan ? 'Edit Plan' : 'Create New Plan'}</CardTitle>
+              <CardDescription>
+                {editingPlan ? 'Update plan details' : 'Add a new pricing plan'}
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={handleSavePlan} className="space-y-4">
+                <div>
+                  <Label htmlFor="plan_name">Plan Name</Label>
+                  <Input
+                    id="plan_name"
+                    value={planForm.name}
+                    onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })}
+                    placeholder="e.g., Starter, Professional"
+                    required
+                  />
+                </div>
+                
+                <div>
+                  <Label htmlFor="plan_price">Price ($)</Label>
+                  <Input
+                    id="plan_price"
+                    type="number"
+                    step="0.01"
+                    value={planForm.price}
+                    onChange={(e) => setPlanForm({ ...planForm, price: e.target.value })}
+                    placeholder="e.g., 9.99"
+                    required
+                  />
+                </div>
+                
+                <div>
+                  <Label htmlFor="plan_credits">Credits</Label>
+                  <Input
+                    id="plan_credits"
+                    type="number"
+                    value={planForm.credits}
+                    onChange={(e) => setPlanForm({ ...planForm, credits: e.target.value })}
+                    placeholder="e.g., 1000"
+                    required
+                  />
+                </div>
+                
+                <div className="flex items-center space-x-2">
+                  <input
+                    type="checkbox"
+                    id="plan_active"
+                    checked={planForm.is_active}
+                    onChange={(e) => setPlanForm({ ...planForm, is_active: e.target.checked })}
+                    className="w-4 h-4"
+                  />
+                  <Label htmlFor="plan_active">Active (visible to users)</Label>
+                </div>
+                
+                <div className="flex gap-2 justify-end pt-4">
+                  <Button type="button" variant="outline" onClick={closePlanModal}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={loading}>
+                    {loading ? 'Saving...' : editingPlan ? 'Update Plan' : 'Create Plan'}
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+      )}
     </Layout>
   );
 }
