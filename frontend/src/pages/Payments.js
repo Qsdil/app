@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { API } from '../App';
 import { Button } from '@/components/ui/button';
@@ -8,13 +8,31 @@ import { toast } from 'sonner';
 import { CreditCard, CheckCircle2 } from 'lucide-react';
 import Layout from '../components/Layout';
 
+// Load Razorpay script
+const loadRazorpayScript = () => {
+  return new Promise((resolve) => {
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.body.appendChild(script);
+  });
+};
+
 export default function Payments() {
   const [plans, setPlans] = useState([]);
   const [loading, setLoading] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
+  const [razorpayLoaded, setRazorpayLoaded] = useState(false);
 
   useEffect(() => {
     fetchPlans();
+    loadRazorpayScript().then((loaded) => {
+      setRazorpayLoaded(loaded);
+      if (!loaded) {
+        toast.error('Failed to load payment gateway. Please refresh the page.');
+      }
+    });
   }, []);
 
   const fetchPlans = async () => {
@@ -26,45 +44,84 @@ export default function Payments() {
     }
   };
 
-  const handlePurchase = async (planId) => {
+  const handleRazorpayPayment = async (planId) => {
+    if (!razorpayLoaded) {
+      toast.error('Payment gateway not loaded. Please refresh the page.');
+      return;
+    }
+
     setLoading(true);
     setSelectedPlan(planId);
     
     try {
       const token = localStorage.getItem('token');
+      const user = JSON.parse(localStorage.getItem('user') || '{}');
+      
+      // Create Razorpay order
       const response = await axios.post(
-        `${API}/payments/create-order?plan_id=${planId}`,
+        `${API}/payments/razorpay/create-order?plan_id=${planId}`,
         {},
         { headers: { Authorization: `Bearer ${token}` } }
       );
       
-      // For demo purposes, we'll simulate payment completion
-      // In production, this would redirect to PayPal
-      const orderId = response.data.order_id;
+      const { razorpay_order_id, amount_in_paise, order_id, key_id } = response.data;
       
-      toast.info('Redirecting to PayPal... (Demo: Auto-completing payment)');
-      
-      // Simulate payment completion
-      setTimeout(async () => {
-        try {
-          await axios.post(
-            `${API}/payments/complete?order_id=${orderId}&transaction_id=demo_tx_${Date.now()}`,
-            {},
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-          toast.success('Payment completed! Credits added to your account.');
-          
-          // Refresh user data
-          setTimeout(() => {
-            window.location.reload();
-          }, 1500);
-        } catch (error) {
-          toast.error('Payment completion failed');
+      // Configure Razorpay options
+      const options = {
+        key: key_id,
+        amount: amount_in_paise,
+        currency: 'INR',
+        name: 'EmailVerifier',
+        description: 'Purchase Credits',
+        order_id: razorpay_order_id,
+        handler: async (response) => {
+          // Payment successful, verify on backend
+          try {
+            await axios.post(
+              `${API}/payments/razorpay/verify`,
+              {
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+                order_id: order_id
+              },
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            
+            toast.success('Payment successful! Credits added to your account.');
+            
+            // Refresh page to update credits
+            setTimeout(() => {
+              window.location.reload();
+            }, 1500);
+          } catch (error) {
+            toast.error('Payment verification failed. Please contact support.');
+            console.error('Verification error:', error);
+          }
+        },
+        prefill: {
+          name: user.email?.split('@')[0] || 'User',
+          email: user.email || '',
+          contact: ''
+        },
+        theme: {
+          color: '#3B82F6'
+        },
+        modal: {
+          ondismiss: () => {
+            setLoading(false);
+            setSelectedPlan(null);
+            toast.info('Payment cancelled');
+          }
         }
-      }, 2000);
+      };
+      
+      const razorpay = new window.Razorpay(options);
+      razorpay.open();
       
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Payment initiation failed');
+      console.error('Payment error:', error);
     } finally {
       setLoading(false);
       setSelectedPlan(null);
@@ -130,9 +187,9 @@ export default function Payments() {
                 </ul>
                 <Button
                   data-testid={`purchase-btn-${index}`}
-                  onClick={() => handlePurchase(plan.id)}
+                  onClick={() => handleRazorpayPayment(plan.id)}
                   className="w-full"
-                  disabled={loading}
+                  disabled={loading || !razorpayLoaded}
                   variant={index === 1 ? 'default' : 'outline'}
                 >
                   {loading && selectedPlan === plan.id ? (
@@ -159,8 +216,14 @@ export default function Payments() {
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-4 border rounded-lg text-center">
                 <CreditCard className="w-8 h-8 mx-auto text-blue-600 mb-2" />
-                <p className="font-semibold">PayPal</p>
+                <p className="font-semibold">Razorpay</p>
                 <Badge className="mt-2 bg-green-600">Active</Badge>
+                <p className="text-xs text-gray-500 mt-1">Cards, UPI, Net Banking</p>
+              </div>
+              <div className="p-4 border rounded-lg text-center opacity-60">
+                <CreditCard className="w-8 h-8 mx-auto text-blue-500 mb-2" />
+                <p className="font-semibold">PayPal</p>
+                <Badge className="mt-2" variant="secondary">Integrating Soon</Badge>
               </div>
               <div className="p-4 border rounded-lg text-center opacity-60">
                 <CreditCard className="w-8 h-8 mx-auto text-orange-600 mb-2" />
@@ -170,11 +233,6 @@ export default function Payments() {
               <div className="p-4 border rounded-lg text-center opacity-60">
                 <CreditCard className="w-8 h-8 mx-auto text-purple-600 mb-2" />
                 <p className="font-semibold">Ethereum (ETH)</p>
-                <Badge className="mt-2" variant="secondary">Coming Soon</Badge>
-              </div>
-              <div className="p-4 border rounded-lg text-center opacity-60">
-                <CreditCard className="w-8 h-8 mx-auto text-blue-500 mb-2" />
-                <p className="font-semibold">XRP</p>
                 <Badge className="mt-2" variant="secondary">Coming Soon</Badge>
               </div>
             </div>
@@ -194,6 +252,16 @@ export default function Payments() {
             </div>
           </CardContent>
         </Card>
+
+        {!razorpayLoaded && (
+          <Card className="glass-card border-orange-500">
+            <CardContent className="p-4">
+              <p className="text-orange-600 text-sm">
+                ⚠️ Payment gateway is loading... If this persists, please refresh the page.
+              </p>
+            </CardContent>
+          </Card>
+        )}
       </div>
     </Layout>
   );
