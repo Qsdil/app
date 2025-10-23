@@ -646,6 +646,13 @@ async def admin_update_plan(plan_id: str, plan: Plan, user: dict = Depends(get_s
     await db.plans.update_one({"id": plan_id}, {"$set": doc})
     return {"message": "Plan updated successfully"}
 
+@api_router.delete("/admin/plans/{plan_id}")
+async def admin_delete_plan(plan_id: str, user: dict = Depends(get_superadmin)):
+    result = await db.plans.delete_one({"id": plan_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    return {"message": "Plan deleted successfully"}
+
 @api_router.get("/admin/payment-providers")
 async def get_payment_providers(user: dict = Depends(get_superadmin)):
     providers = await db.payment_providers.find({}, {"_id": 0}).to_list(100)
