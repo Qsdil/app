@@ -409,6 +409,113 @@ async def complete_payment(order_id: str, transaction_id: str, user: dict = Depe
     
     return {"message": "Payment completed successfully", "credits_added": transaction['credits']}
 
+# Razorpay Payment Routes
+class RazorpayVerifyPayment(BaseModel):
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+    order_id: str  # Our transaction ID
+
+@api_router.post("/payments/razorpay/create-order")
+async def create_razorpay_order(plan_id: str, user: dict = Depends(get_current_user)):
+    if not razorpay_client:
+        raise HTTPException(status_code=503, detail="Razorpay is not configured")
+    
+    plan = await db.plans.find_one({"id": plan_id}, {"_id": 0})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    # Create transaction record
+    transaction = Transaction(
+        user_id=user['id'],
+        type="credit_purchase",
+        amount=plan['price'],
+        credits=plan['credits'],
+        status="pending",
+        payment_provider="razorpay"
+    )
+    doc = transaction.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.transactions.insert_one(doc)
+    
+    # Create Razorpay order (amount in paise)
+    amount_in_paise = int(plan['price'] * 100)
+    
+    try:
+        razorpay_order = razorpay_client.order.create({
+            "amount": amount_in_paise,
+            "currency": "INR",
+            "receipt": transaction.id,
+            "payment_capture": 1
+        })
+        
+        # Update transaction with razorpay order id
+        await db.transactions.update_one(
+            {"id": transaction.id},
+            {"$set": {"razorpay_order_id": razorpay_order['id']}}
+        )
+        
+        return {
+            "order_id": transaction.id,
+            "razorpay_order_id": razorpay_order['id'],
+            "amount": plan['price'],
+            "amount_in_paise": amount_in_paise,
+            "credits": plan['credits'],
+            "currency": "INR",
+            "key_id": RAZORPAY_KEY_ID
+        }
+    except Exception as e:
+        logging.error(f"Razorpay order creation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to create payment order")
+
+@api_router.post("/payments/razorpay/verify")
+async def verify_razorpay_payment(payment_data: RazorpayVerifyPayment, user: dict = Depends(get_current_user)):
+    if not razorpay_client:
+        raise HTTPException(status_code=503, detail="Razorpay is not configured")
+    
+    # Verify signature
+    generated_signature = hmac.new(
+        RAZORPAY_KEY_SECRET.encode(),
+        f"{payment_data.razorpay_order_id}|{payment_data.razorpay_payment_id}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+    
+    if generated_signature != payment_data.razorpay_signature:
+        raise HTTPException(status_code=400, detail="Invalid payment signature")
+    
+    # Get transaction
+    transaction = await db.transactions.find_one(
+        {"id": payment_data.order_id, "user_id": user['id']},
+        {"_id": 0}
+    )
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    
+    if transaction['status'] != "pending":
+        raise HTTPException(status_code=400, detail="Transaction already processed")
+    
+    # Update transaction
+    await db.transactions.update_one(
+        {"id": payment_data.order_id},
+        {"$set": {
+            "status": "completed",
+            "transaction_id": payment_data.razorpay_payment_id,
+            "razorpay_order_id": payment_data.razorpay_order_id
+        }}
+    )
+    
+    # Add credits to user
+    await db.users.update_one(
+        {"id": user['id']},
+        {"$inc": {"credits": transaction['credits']}}
+    )
+    
+    return {
+        "message": "Payment verified successfully",
+        "credits_added": transaction['credits'],
+        "payment_id": payment_data.razorpay_payment_id
+    }
+
 # Single Email Verifier
 @api_router.post("/verify/single")
 async def verify_single_email(email: str, user: dict = Depends(get_current_user)):
