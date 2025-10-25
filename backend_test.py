@@ -88,7 +88,10 @@ class EmailVerifierTester:
             print("Admin user doesn't exist, creating...")
             return self.create_superadmin()
         else:
-            error_msg = response.json().get("detail", "Unknown error") if response else "No response"
+            try:
+                error_msg = response.json().get("detail", "Unknown error") if response else "No response"
+            except:
+                error_msg = f"HTTP {response.status_code}" if response else "No response"
             self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
             return False
     
