@@ -484,9 +484,20 @@ async def create_razorpay_order(plan_id: str, user: dict = Depends(get_current_u
     if not razorpay_client:
         raise HTTPException(status_code=503, detail="Razorpay is not configured")
     
-    plan = await db.plans.find_one({"id": plan_id}, {"_id": 0})
+    # Validate plan exists and is active
+    plan = await db.plans.find_one({"id": plan_id, "is_active": True}, {"_id": 0})
     if not plan:
-        raise HTTPException(status_code=404, detail="Plan not found")
+        raise HTTPException(status_code=404, detail="Plan not found or inactive")
+    
+    # Validate plan has valid price and credits
+    if plan['price'] <= 0:
+        raise HTTPException(status_code=400, detail="Invalid plan: price must be positive")
+    if plan['credits'] <= 0:
+        raise HTTPException(status_code=400, detail="Invalid plan: credits must be positive")
+    
+    # Transaction limit check (max ₹75,000 per transaction ≈ $1000)
+    if plan['price'] > 75000:
+        raise HTTPException(status_code=400, detail="Transaction amount exceeds limit (₹75,000 max)")
     
     # Create transaction record
     transaction = Transaction(
@@ -504,6 +515,11 @@ async def create_razorpay_order(plan_id: str, user: dict = Depends(get_current_u
     # Create Razorpay order (amount in paise)
     amount_in_paise = int(plan['price'] * 100)
     
+    # Validate amount
+    if amount_in_paise <= 0:
+        await db.transactions.update_one({"id": transaction.id}, {"$set": {"status": "failed"}})
+        raise HTTPException(status_code=400, detail="Invalid amount")
+    
     try:
         razorpay_order = razorpay_client.order.create({
             "amount": amount_in_paise,
@@ -518,6 +534,8 @@ async def create_razorpay_order(plan_id: str, user: dict = Depends(get_current_u
             {"$set": {"razorpay_order_id": razorpay_order['id']}}
         )
         
+        logger.info(f"Razorpay order created: {razorpay_order['id']} for user {user['id']}")
+        
         return {
             "order_id": transaction.id,
             "razorpay_order_id": razorpay_order['id'],
@@ -528,7 +546,12 @@ async def create_razorpay_order(plan_id: str, user: dict = Depends(get_current_u
             "key_id": RAZORPAY_KEY_ID
         }
     except Exception as e:
-        logging.error(f"Razorpay order creation failed: {str(e)}")
+        # Mark transaction as failed
+        await db.transactions.update_one(
+            {"id": transaction.id},
+            {"$set": {"status": "failed"}}
+        )
+        logger.error(f"Razorpay order creation failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Failed to create payment order")
 
 @api_router.post("/payments/razorpay/verify")
