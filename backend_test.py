@@ -15,7 +15,7 @@ import io
 from datetime import datetime
 
 # Configuration
-BASE_URL = "https://transaction-shield-2.preview.emergentagent.com/api"
+BASE_URL = "http://localhost:8001/api"
 SUPERADMIN_EMAIL = "admin@emailverifier.com"
 SUPERADMIN_PASSWORD = "admin123"
 
