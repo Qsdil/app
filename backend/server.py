@@ -559,15 +559,9 @@ async def verify_razorpay_payment(payment_data: RazorpayVerifyPayment, user: dic
     if not razorpay_client:
         raise HTTPException(status_code=503, detail="Razorpay is not configured")
     
-    # Verify signature
-    generated_signature = hmac.new(
-        RAZORPAY_KEY_SECRET.encode(),
-        f"{payment_data.razorpay_order_id}|{payment_data.razorpay_payment_id}".encode(),
-        hashlib.sha256
-    ).hexdigest()
-    
-    if generated_signature != payment_data.razorpay_signature:
-        raise HTTPException(status_code=400, detail="Invalid payment signature")
+    # Validate inputs
+    if not payment_data.razorpay_order_id or not payment_data.razorpay_payment_id or not payment_data.razorpay_signature:
+        raise HTTPException(status_code=400, detail="Missing payment verification data")
     
     # Get transaction
     transaction = await db.transactions.find_one(
@@ -575,32 +569,106 @@ async def verify_razorpay_payment(payment_data: RazorpayVerifyPayment, user: dic
         {"_id": 0}
     )
     if not transaction:
-        raise HTTPException(status_code=404, detail="Transaction not found")
+        raise HTTPException(status_code=404, detail="Transaction not found or unauthorized")
     
-    if transaction['status'] != "pending":
-        raise HTTPException(status_code=400, detail="Transaction already processed")
+    # Check if already processed (idempotency)
+    if transaction['status'] == "completed":
+        logger.warning(f"Duplicate Razorpay payment verification for transaction {payment_data.order_id}")
+        return {
+            "message": "Payment already verified and completed",
+            "credits_added": transaction['credits'],
+            "payment_id": transaction.get('transaction_id', payment_data.razorpay_payment_id),
+            "already_processed": True
+        }
     
-    # Update transaction
-    await db.transactions.update_one(
-        {"id": payment_data.order_id},
-        {"$set": {
-            "status": "completed",
-            "transaction_id": payment_data.razorpay_payment_id,
-            "razorpay_order_id": payment_data.razorpay_order_id
-        }}
+    if transaction['status'] not in ["pending"]:
+        raise HTTPException(status_code=400, detail=f"Transaction in {transaction['status']} state, cannot verify")
+    
+    # Check for duplicate payment_id
+    existing_tx = await db.transactions.find_one(
+        {"transaction_id": payment_data.razorpay_payment_id, "status": "completed"},
+        {"_id": 0}
     )
+    if existing_tx:
+        raise HTTPException(status_code=400, detail="This payment ID has already been processed")
     
-    # Add credits to user
-    await db.users.update_one(
-        {"id": user['id']},
-        {"$inc": {"credits": transaction['credits']}}
-    )
+    # Verify signature
+    try:
+        generated_signature = hmac.new(
+            RAZORPAY_KEY_SECRET.encode(),
+            f"{payment_data.razorpay_order_id}|{payment_data.razorpay_payment_id}".encode(),
+            hashlib.sha256
+        ).hexdigest()
+        
+        if generated_signature != payment_data.razorpay_signature:
+            # Mark as failed
+            await db.transactions.update_one(
+                {"id": payment_data.order_id},
+                {"$set": {"status": "failed"}}
+            )
+            logger.warning(f"Invalid Razorpay signature for transaction {payment_data.order_id}")
+            raise HTTPException(status_code=400, detail="Invalid payment signature")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Signature verification error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Payment verification failed")
     
-    return {
-        "message": "Payment verified successfully",
-        "credits_added": transaction['credits'],
-        "payment_id": payment_data.razorpay_payment_id
-    }
+    # Validate credits amount
+    if transaction['credits'] <= 0:
+        await db.transactions.update_one(
+            {"id": payment_data.order_id},
+            {"$set": {"status": "failed"}}
+        )
+        raise HTTPException(status_code=400, detail="Invalid transaction: credits must be positive")
+    
+    try:
+        # Update transaction status first with all payment details
+        result = await db.transactions.update_one(
+            {"id": payment_data.order_id, "status": "pending"},
+            {"$set": {
+                "status": "completed",
+                "transaction_id": payment_data.razorpay_payment_id,
+                "razorpay_order_id": payment_data.razorpay_order_id
+            }}
+        )
+        
+        if result.modified_count == 0:
+            raise HTTPException(status_code=409, detail="Transaction state changed, please retry")
+        
+        # Add credits to user atomically
+        user_result = await db.users.update_one(
+            {"id": user['id']},
+            {"$inc": {"credits": transaction['credits']}}
+        )
+        
+        if user_result.modified_count == 0:
+            # Rollback transaction status
+            await db.transactions.update_one(
+                {"id": payment_data.order_id},
+                {"$set": {"status": "failed"}}
+            )
+            logger.error(f"Failed to add credits for transaction {payment_data.order_id}")
+            raise HTTPException(status_code=500, detail="Failed to add credits, transaction rolled back")
+        
+        logger.info(f"Razorpay payment verified: {payment_data.razorpay_payment_id}, {transaction['credits']} credits added to user {user['id']}")
+        
+        return {
+            "message": "Payment verified successfully",
+            "credits_added": transaction['credits'],
+            "payment_id": payment_data.razorpay_payment_id
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Payment verification error for {payment_data.order_id}: {str(e)}")
+        # Mark transaction as failed
+        await db.transactions.update_one(
+            {"id": payment_data.order_id},
+            {"$set": {"status": "failed"}}
+        )
+        raise HTTPException(status_code=500, detail="Payment verification failed")
 
 # Single Email Verifier
 @api_router.post("/verify/single")
