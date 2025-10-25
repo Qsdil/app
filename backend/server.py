@@ -673,33 +673,63 @@ async def verify_razorpay_payment(payment_data: RazorpayVerifyPayment, user: dic
 # Single Email Verifier
 @api_router.post("/verify/single")
 async def verify_single_email(email: str, user: dict = Depends(get_current_user)):
-    if user['credits'] < 1:
-        raise HTTPException(status_code=400, detail="Insufficient credits")
+    # Validate email input
+    if not email or not email.strip():
+        raise HTTPException(status_code=400, detail="Email address is required")
+    
+    email = email.strip()
+    
+    # Check user has sufficient credits
+    current_user = await db.users.find_one({"id": user['id']}, {"_id": 0, "credits": 1})
+    if not current_user or current_user.get('credits', 0) < 1:
+        raise HTTPException(
+            status_code=402,
+            detail="Insufficient credits. You need at least 1 credit to verify an email."
+        )
     
     # Import verification logic
     from email_verifier import verify_email_address
     
     use_proxy = user.get('use_proxy', False)
-    result = await verify_email_address(email, use_proxy=use_proxy)
     
-    # Deduct credit
-    await db.users.update_one({"id": user['id']}, {"$inc": {"credits": -1}})
-    
-    # Save to ledger
-    ledger_entry = LedgerEntry(
-        user_id=user['id'],
-        email=email,
-        domain=email.split('@')[1] if '@' in email else '',
-        verified=result['status'] == 'valid',
-        is_free_mail=result.get('is_free_mail', False),
-        is_catch_all=result.get('is_catch_all', False),
-        provider=result.get('provider')
-    )
-    doc = ledger_entry.model_dump()
-    doc['created_at'] = doc['created_at'].isoformat()
-    await db.ledger.insert_one(doc)
-    
-    return result
+    try:
+        result = await verify_email_address(email, use_proxy=use_proxy)
+        
+        # Deduct credit atomically with validation
+        deduct_result = await db.users.update_one(
+            {"id": user['id'], "credits": {"$gte": 1}},
+            {"$inc": {"credits": -1}}
+        )
+        
+        if deduct_result.modified_count == 0:
+            raise HTTPException(
+                status_code=402,
+                detail="Insufficient credits or credit update failed"
+            )
+        
+        # Save to ledger
+        ledger_entry = LedgerEntry(
+            user_id=user['id'],
+            email=email,
+            domain=email.split('@')[1] if '@' in email else '',
+            verified=result['status'] == 'valid',
+            is_free_mail=result.get('is_free_mail', False),
+            is_catch_all=result.get('is_catch_all', False),
+            provider=result.get('provider')
+        )
+        doc = ledger_entry.model_dump()
+        doc['created_at'] = doc['created_at'].isoformat()
+        await db.ledger.insert_one(doc)
+        
+        logger.info(f"Single verification completed for user {user['id']}, email {email}")
+        
+        return result
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Email verification error for {email}: {str(e)}")
+        raise HTTPException(status_code=500, detail="Email verification failed")
 
 # Bulk Email Verifier
 @api_router.post("/verify/bulk")
