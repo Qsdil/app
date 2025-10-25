@@ -28,6 +28,11 @@ async def process_verification_job_async(job_id: str):
         logger.error(f"Job {job_id} not found")
         return
     
+    # Check if job was cancelled
+    if job['status'] == 'cancelled':
+        logger.info(f"Job {job_id} is cancelled, skipping processing")
+        return
+    
     # Get user's proxy preference
     user = await db.users.find_one({"id": job['user_id']}, {"_id": 0})
     use_proxy = user.get('use_proxy', False) if user else False
@@ -50,8 +55,16 @@ async def process_verification_job_async(job_id: str):
         
         results = []
         total = len(reader)
+        credits_reserved = job.get('credits_reserved', total)
         
         for i, row in enumerate(reader, start=1):
+            # Check if job was cancelled during processing
+            current_job = await db.verification_jobs.find_one({"id": job_id}, {"_id": 0, "status": 1})
+            if current_job and current_job.get('status') == 'cancelled':
+                logger.info(f"Job {job_id} cancelled during processing")
+                # Don't refund here - already refunded when cancelled
+                return
+            
             email = (row.get(email_field) or '').strip()
             
             if not email:
@@ -90,11 +103,8 @@ async def process_verification_job_async(job_id: str):
                     "created_at": datetime.now(timezone.utc).isoformat()
                 })
         
-        # Deduct credits
-        await db.users.update_one(
-            {"id": job['user_id']},
-            {"$inc": {"credits": -total}}
-        )
+        # Credits were already deducted upfront (reserved)
+        # No need to deduct again - the reservation is the payment
         
         # Update job with results
         await db.verification_jobs.update_one(
@@ -109,10 +119,20 @@ async def process_verification_job_async(job_id: str):
             }
         )
         
-        logger.info(f"Verification job {job_id} completed successfully")
+        logger.info(f"Verification job {job_id} completed successfully, {total} emails processed")
         
     except Exception as e:
         logger.error(f"Error processing verification job {job_id}: {str(e)}")
+        
+        # Refund reserved credits on failure
+        credits_reserved = job.get('credits_reserved', 0)
+        if credits_reserved > 0:
+            await db.users.update_one(
+                {"id": job['user_id']},
+                {"$inc": {"credits": credits_reserved}}
+            )
+            logger.info(f"Refunded {credits_reserved} credits to user {job['user_id']} due to job failure")
+        
         await db.verification_jobs.update_one(
             {"id": job_id},
             {"$set": {"status": "failed", "progress": 0}}
