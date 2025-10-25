@@ -361,9 +361,20 @@ async def get_plans():
 # Payment Routes
 @api_router.post("/payments/create-order")
 async def create_payment_order(plan_id: str, user: dict = Depends(get_current_user)):
-    plan = await db.plans.find_one({"id": plan_id}, {"_id": 0})
+    # Validate plan exists and is active
+    plan = await db.plans.find_one({"id": plan_id, "is_active": True}, {"_id": 0})
     if not plan:
-        raise HTTPException(status_code=404, detail="Plan not found")
+        raise HTTPException(status_code=404, detail="Plan not found or inactive")
+    
+    # Validate plan has valid price and credits
+    if plan['price'] <= 0:
+        raise HTTPException(status_code=400, detail="Invalid plan: price must be positive")
+    if plan['credits'] <= 0:
+        raise HTTPException(status_code=400, detail="Invalid plan: credits must be positive")
+    
+    # Transaction limit check (max $1000 per transaction)
+    if plan['price'] > 1000:
+        raise HTTPException(status_code=400, detail="Transaction amount exceeds limit ($1000 max)")
     
     # Create transaction record
     transaction = Transaction(
@@ -378,6 +389,8 @@ async def create_payment_order(plan_id: str, user: dict = Depends(get_current_us
     doc['created_at'] = doc['created_at'].isoformat()
     await db.transactions.insert_one(doc)
     
+    logger.info(f"Payment order created: {transaction.id} for user {user['id']}")
+    
     # For now, return order details - PayPal integration would be handled on frontend
     return {
         "order_id": transaction.id,
@@ -388,26 +401,76 @@ async def create_payment_order(plan_id: str, user: dict = Depends(get_current_us
 
 @api_router.post("/payments/complete")
 async def complete_payment(order_id: str, transaction_id: str, user: dict = Depends(get_current_user)):
+    # Validate inputs
+    if not order_id or not transaction_id:
+        raise HTTPException(status_code=400, detail="Order ID and transaction ID are required")
+    
     transaction = await db.transactions.find_one({"id": order_id, "user_id": user['id']}, {"_id": 0})
     if not transaction:
-        raise HTTPException(status_code=404, detail="Transaction not found")
+        raise HTTPException(status_code=404, detail="Transaction not found or unauthorized")
     
-    if transaction['status'] != "pending":
-        raise HTTPException(status_code=400, detail="Transaction already processed")
+    # Check if already processed (idempotency)
+    if transaction['status'] == "completed":
+        logger.warning(f"Duplicate payment completion attempt for transaction {order_id}")
+        return {
+            "message": "Payment already completed",
+            "credits_added": transaction['credits'],
+            "already_processed": True
+        }
     
-    # Update transaction
-    await db.transactions.update_one(
-        {"id": order_id},
-        {"$set": {"status": "completed", "transaction_id": transaction_id}}
-    )
+    if transaction['status'] not in ["pending"]:
+        raise HTTPException(status_code=400, detail=f"Transaction in {transaction['status']} state, cannot complete")
     
-    # Add credits to user
-    await db.users.update_one(
-        {"id": user['id']},
-        {"$inc": {"credits": transaction['credits']}}
-    )
+    # Check for duplicate transaction_id
+    existing_tx = await db.transactions.find_one({"transaction_id": transaction_id, "status": "completed"}, {"_id": 0})
+    if existing_tx:
+        raise HTTPException(status_code=400, detail="This payment ID has already been processed")
     
-    return {"message": "Payment completed successfully", "credits_added": transaction['credits']}
+    # Validate credits amount
+    if transaction['credits'] <= 0:
+        raise HTTPException(status_code=400, detail="Invalid transaction: credits must be positive")
+    
+    try:
+        # Update transaction status first
+        result = await db.transactions.update_one(
+            {"id": order_id, "status": "pending"},
+            {"$set": {"status": "completed", "transaction_id": transaction_id}}
+        )
+        
+        if result.modified_count == 0:
+            raise HTTPException(status_code=409, detail="Transaction state changed, please retry")
+        
+        # Add credits to user atomically
+        user_result = await db.users.update_one(
+            {"id": user['id']},
+            {"$inc": {"credits": transaction['credits']}}
+        )
+        
+        if user_result.modified_count == 0:
+            # Rollback transaction status
+            await db.transactions.update_one(
+                {"id": order_id},
+                {"$set": {"status": "failed"}}
+            )
+            raise HTTPException(status_code=500, detail="Failed to add credits, transaction rolled back")
+        
+        logger.info(f"Payment completed: {order_id}, {transaction['credits']} credits added to user {user['id']}")
+        
+        return {
+            "message": "Payment completed successfully",
+            "credits_added": transaction['credits']
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Payment completion error for {order_id}: {str(e)}")
+        # Mark transaction as failed
+        await db.transactions.update_one(
+            {"id": order_id},
+            {"$set": {"status": "failed"}}
+        )
+        raise HTTPException(status_code=500, detail="Payment processing failed")
 
 # Razorpay Payment Routes
 class RazorpayVerifyPayment(BaseModel):
