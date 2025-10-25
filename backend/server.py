@@ -1151,21 +1151,67 @@ async def admin_get_plans(user: dict = Depends(get_superadmin)):
 
 @api_router.post("/admin/plans")
 async def admin_create_plan(plan: Plan, user: dict = Depends(get_superadmin)):
+    # Validate plan data
+    if plan.price <= 0:
+        raise HTTPException(status_code=400, detail="Plan price must be positive")
+    if plan.credits <= 0:
+        raise HTTPException(status_code=400, detail="Plan credits must be positive")
+    if plan.price > 100000:
+        raise HTTPException(status_code=400, detail="Plan price too high (max $100,000)")
+    if plan.credits > 10000000:
+        raise HTTPException(status_code=400, detail="Plan credits too high (max 10M)")
+    if not plan.name or not plan.name.strip():
+        raise HTTPException(status_code=400, detail="Plan name is required")
+    
+    # Check for duplicate plan name
+    existing = await db.plans.find_one({"name": plan.name}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail=f"Plan with name '{plan.name}' already exists")
+    
     doc = plan.model_dump()
     await db.plans.insert_one(doc)
+    logger.info(f"Plan created by admin {user['id']}: {plan.name}")
     return {"message": "Plan created successfully", "plan_id": plan.id}
 
 @api_router.put("/admin/plans/{plan_id}")
 async def admin_update_plan(plan_id: str, plan: Plan, user: dict = Depends(get_superadmin)):
+    # Validate plan exists
+    existing = await db.plans.find_one({"id": plan_id}, {"_id": 0})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    # Validate plan data
+    if plan.price <= 0:
+        raise HTTPException(status_code=400, detail="Plan price must be positive")
+    if plan.credits <= 0:
+        raise HTTPException(status_code=400, detail="Plan credits must be positive")
+    if plan.price > 100000:
+        raise HTTPException(status_code=400, detail="Plan price too high (max $100,000)")
+    if plan.credits > 10000000:
+        raise HTTPException(status_code=400, detail="Plan credits too high (max 10M)")
+    if not plan.name or not plan.name.strip():
+        raise HTTPException(status_code=400, detail="Plan name is required")
+    
     doc = plan.model_dump()
     await db.plans.update_one({"id": plan_id}, {"$set": doc})
+    logger.info(f"Plan updated by admin {user['id']}: {plan_id}")
     return {"message": "Plan updated successfully"}
 
 @api_router.delete("/admin/plans/{plan_id}")
 async def admin_delete_plan(plan_id: str, user: dict = Depends(get_superadmin)):
+    # Check if plan has pending transactions
+    pending_tx = await db.transactions.find_one({"plan_id": plan_id, "status": "pending"}, {"_id": 0})
+    if pending_tx:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete plan with pending transactions. Deactivate instead."
+        )
+    
     result = await db.plans.delete_one({"id": plan_id})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Plan not found")
+    
+    logger.info(f"Plan deleted by admin {user['id']}: {plan_id}")
     return {"message": "Plan deleted successfully"}
 
 @api_router.get("/admin/payment-providers")
