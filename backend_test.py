@@ -80,7 +80,11 @@ class EmailVerifierTester:
             "password": SUPERADMIN_PASSWORD
         })
         
-        if response:
+        print(f"Response object: {response}")
+        print(f"Response type: {type(response)}")
+        
+        if response is not None:
+            print(f"Status code: {response.status_code}")
             if response.status_code == 200:
                 data = response.json()
                 self.admin_token = data.get("token")
@@ -104,6 +108,7 @@ class EmailVerifierTester:
                 self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
                 return False
         else:
+            print("Response is None")
             self.log_result("Admin Authentication", False, "No response from server")
             return False
     
