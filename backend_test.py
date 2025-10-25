@@ -99,6 +99,7 @@ class EmailVerifierTester:
                 error_msg = response.json().get("detail", "Unknown error") if response else "No response"
             except:
                 error_msg = f"HTTP {response.status_code}" if response else "No response"
+            print(f"Authentication failed with: {error_msg}")
             self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
             return False
     
