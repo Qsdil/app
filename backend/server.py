@@ -954,9 +954,13 @@ async def find_single_email(first_name: str, last_name: str, domain: str, user: 
 # Bulk Email Finder
 @api_router.post("/finder/bulk")
 async def find_bulk_emails(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    content = await file.read()
-    csv_data = content.decode('utf-8')
-    reader = list(csv.DictReader(io.StringIO(csv_data)))
+    try:
+        content = await file.read()
+        csv_data = content.decode('utf-8')
+        reader = list(csv.DictReader(io.StringIO(csv_data)))
+    except Exception as e:
+        logger.error(f"CSV parsing error: {str(e)}")
+        raise HTTPException(status_code=400, detail="Invalid CSV file format")
     
     if not reader:
         raise HTTPException(status_code=400, detail="Empty CSV file")
@@ -964,22 +968,75 @@ async def find_bulk_emails(file: UploadFile = File(...), user: dict = Depends(ge
     if len(reader) > 1000:
         raise HTTPException(status_code=400, detail="Maximum 1000 records per upload")
     
-    # Create job
-    job = FinderJob(
-        user_id=user['id'],
-        type="bulk",
-        status="pending",
-        total_count=len(reader),
-        input_data=csv_data
+    if len(reader) < 1:
+        raise HTTPException(status_code=400, detail="CSV must contain at least 1 record")
+    
+    # Email finder can use multiple credits per entry (up to 7 attempts)
+    # Reserve minimum credits (1 per entry), actual usage tracked during processing
+    min_credits_needed = len(reader)
+    max_credits_needed = len(reader) * 7  # Maximum if all attempts are used
+    
+    # Check user has sufficient credits for minimum
+    current_user = await db.users.find_one({"id": user['id']}, {"_id": 0, "credits": 1})
+    user_credits = current_user.get('credits', 0) if current_user else 0
+    
+    if user_credits < min_credits_needed:
+        raise HTTPException(
+            status_code=402,
+            detail=f"Insufficient credits. You need at least {min_credits_needed} credits but have {user_credits}. Note: Email finder may use up to {max_credits_needed} credits."
+        )
+    
+    # Reserve estimated credits (average 3 attempts per email)
+    estimated_credits = len(reader) * 3
+    credits_to_reserve = min(estimated_credits, user_credits)
+    
+    reserve_result = await db.users.update_one(
+        {"id": user['id'], "credits": {"$gte": credits_to_reserve}},
+        {"$inc": {"credits": -credits_to_reserve}}
     )
-    doc = job.model_dump()
-    doc['created_at'] = doc['created_at'].isoformat()
-    await db.finder_jobs.insert_one(doc)
     
-    # Queue job
-    queue.enqueue('worker.process_finder_job', job.id)
+    if reserve_result.modified_count == 0:
+        raise HTTPException(
+            status_code=402,
+            detail="Insufficient credits or credit reservation failed"
+        )
     
-    return {"job_id": job.id, "status": "pending", "total_count": len(reader)}
+    try:
+        # Create job
+        job = FinderJob(
+            user_id=user['id'],
+            type="bulk",
+            status="pending",
+            total_count=len(reader),
+            input_data=csv_data
+        )
+        doc = job.model_dump()
+        doc['created_at'] = doc['created_at'].isoformat()
+        doc['credits_reserved'] = credits_to_reserve
+        await db.finder_jobs.insert_one(doc)
+        
+        # Queue job
+        queue.enqueue('worker.process_finder_job', job.id)
+        
+        logger.info(f"Bulk finder job created: {job.id} for user {user['id']}, {len(reader)} records, {credits_to_reserve} credits reserved")
+        
+        return {
+            "job_id": job.id,
+            "status": "pending",
+            "total_count": len(reader),
+            "credits_reserved": credits_to_reserve,
+            "estimated_credits": estimated_credits,
+            "max_credits": max_credits_needed
+        }
+        
+    except Exception as e:
+        # Refund reserved credits if job creation failed
+        await db.users.update_one(
+            {"id": user['id']},
+            {"$inc": {"credits": credits_to_reserve}}
+        )
+        logger.error(f"Bulk finder job creation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to create finder job")
 
 @api_router.get("/finder/job/{job_id}")
 async def get_finder_job(job_id: str, user: dict = Depends(get_current_user)):
