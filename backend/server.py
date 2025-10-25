@@ -1045,6 +1045,43 @@ async def get_finder_job(job_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Job not found")
     return job
 
+@api_router.post("/finder/job/{job_id}/cancel")
+async def cancel_finder_job(job_id: str, user: dict = Depends(get_current_user)):
+    """Cancel a pending or processing finder job and refund remaining credits"""
+    job = await db.finder_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    # Only allow cancellation of pending or processing jobs
+    if job['status'] not in ['pending', 'processing']:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot cancel job with status: {job['status']}"
+        )
+    
+    # Update job status
+    await db.finder_jobs.update_one(
+        {"id": job_id},
+        {"$set": {"status": "cancelled"}}
+    )
+    
+    # Calculate credits to refund
+    credits_reserved = job.get('credits_reserved', 0)
+    # If job was processing, we might have already used some credits
+    # For simplicity, refund all reserved credits if job is cancelled early
+    if credits_reserved > 0:
+        await db.users.update_one(
+            {"id": user['id']},
+            {"$inc": {"credits": credits_reserved}}
+        )
+        logger.info(f"Finder job {job_id} cancelled, refunded {credits_reserved} credits to user {user['id']}")
+        return {
+            "message": "Job cancelled successfully",
+            "credits_refunded": credits_reserved
+        }
+    
+    return {"message": "Job cancelled successfully"}
+
 @api_router.get("/finder/job/{job_id}/download")
 async def download_finder_results(job_id: str, user: dict = Depends(get_current_user)):
     job = await db.finder_jobs.find_one({"id": job_id, "user_id": user['id']}, {"_id": 0})
