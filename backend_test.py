@@ -67,9 +67,10 @@ class EmailVerifierTester:
             return None
     
     def setup_admin_auth(self):
-        """Authenticate as superadmin"""
+        """Create and authenticate as superadmin"""
         print("\n=== Setting up Admin Authentication ===")
         
+        # First try to login
         response = self.make_request("POST", "/auth/login", {
             "email": SUPERADMIN_EMAIL,
             "password": SUPERADMIN_PASSWORD
@@ -80,10 +81,74 @@ class EmailVerifierTester:
             self.admin_token = data.get("token")
             self.log_result("Admin Authentication", True, "Successfully authenticated as superadmin")
             return True
+        elif response and response.status_code == 401:
+            # Admin doesn't exist, create it
+            print("Admin user doesn't exist, creating...")
+            return self.create_superadmin()
         else:
             error_msg = response.json().get("detail", "Unknown error") if response else "No response"
             self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
             return False
+    
+    def create_superadmin(self):
+        """Create superadmin user directly in database"""
+        print("Creating superadmin user...")
+        
+        # Create superadmin via signup first
+        signup_response = self.make_request("POST", "/auth/signup", {
+            "email": SUPERADMIN_EMAIL,
+            "password": SUPERADMIN_PASSWORD
+        })
+        
+        if signup_response and signup_response.status_code == 200:
+            print("Superadmin user created, now need to verify and promote...")
+            
+            # For testing, we'll manually update the user in database to be verified and superadmin
+            # This is a test environment workaround
+            try:
+                import pymongo
+                from pymongo import MongoClient
+                import bcrypt
+                
+                client = MongoClient("mongodb://localhost:27017")
+                db = client["emailverifier_db"]
+                
+                # Update the user to be verified and superadmin
+                password_hash = bcrypt.hashpw(SUPERADMIN_PASSWORD.encode(), bcrypt.gensalt()).decode()
+                
+                result = db.users.update_one(
+                    {"email": SUPERADMIN_EMAIL},
+                    {"$set": {
+                        "is_verified": True,
+                        "role": "superadmin",
+                        "password_hash": password_hash,
+                        "otp_code": None,
+                        "otp_expires": None
+                    }}
+                )
+                
+                if result.modified_count > 0:
+                    print("Successfully promoted user to superadmin")
+                    
+                    # Now try to login
+                    login_response = self.make_request("POST", "/auth/login", {
+                        "email": SUPERADMIN_EMAIL,
+                        "password": SUPERADMIN_PASSWORD
+                    })
+                    
+                    if login_response and login_response.status_code == 200:
+                        data = login_response.json()
+                        self.admin_token = data.get("token")
+                        self.log_result("Admin Creation & Authentication", True, "Successfully created and authenticated superadmin")
+                        return True
+                
+                client.close()
+                
+            except Exception as e:
+                print(f"Error creating superadmin: {str(e)}")
+        
+        self.log_result("Admin Creation", False, "Failed to create superadmin user")
+        return False
     
     def create_test_user(self):
         """Create and verify test user"""
