@@ -80,27 +80,31 @@ class EmailVerifierTester:
             "password": SUPERADMIN_PASSWORD
         })
         
-        if response and response.status_code == 200:
-            data = response.json()
-            self.admin_token = data.get("token")
-            self.log_result("Admin Authentication", True, "Successfully authenticated as superadmin")
-            return True
-        elif response and response.status_code == 401:
-            # Admin doesn't exist, create it
-            print("Admin user doesn't exist, creating...")
-            try:
-                error_detail = response.json().get("detail", "Invalid credentials")
-                print(f"Login error: {error_detail}")
-            except:
-                print("Could not parse error response")
-            return self.create_superadmin()
+        if response:
+            if response.status_code == 200:
+                data = response.json()
+                self.admin_token = data.get("token")
+                self.log_result("Admin Authentication", True, "Successfully authenticated as superadmin")
+                return True
+            elif response.status_code == 401:
+                # Admin doesn't exist, create it
+                print("Admin user doesn't exist, creating...")
+                try:
+                    error_detail = response.json().get("detail", "Invalid credentials")
+                    print(f"Login error: {error_detail}")
+                except:
+                    print("Could not parse error response")
+                return self.create_superadmin()
+            else:
+                try:
+                    error_msg = response.json().get("detail", "Unknown error")
+                except:
+                    error_msg = f"HTTP {response.status_code}"
+                print(f"Authentication failed with: {error_msg}")
+                self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
+                return False
         else:
-            try:
-                error_msg = response.json().get("detail", "Unknown error") if response else "No response"
-            except:
-                error_msg = f"HTTP {response.status_code}" if response else "No response"
-            print(f"Authentication failed with: {error_msg}")
-            self.log_result("Admin Authentication", False, f"Failed to authenticate: {error_msg}")
+            self.log_result("Admin Authentication", False, "No response from server")
             return False
     
     def create_superadmin(self):
