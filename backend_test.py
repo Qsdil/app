@@ -86,6 +86,11 @@ class EmailVerifierTester:
         elif response and response.status_code == 401:
             # Admin doesn't exist, create it
             print("Admin user doesn't exist, creating...")
+            try:
+                error_detail = response.json().get("detail", "Invalid credentials")
+                print(f"Login error: {error_detail}")
+            except:
+                print("Could not parse error response")
             return self.create_superadmin()
         else:
             try:
