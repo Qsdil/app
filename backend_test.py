@@ -47,20 +47,22 @@ class EmailVerifierTester:
         """Make HTTP request with error handling"""
         url = f"{BASE_URL}{endpoint}"
         try:
+            print(f"Making request: {method} {url}")
             if method.upper() == "GET":
-                response = self.session.get(url, headers=headers)
+                response = self.session.get(url, headers=headers, timeout=10)
             elif method.upper() == "POST":
                 if files:
-                    response = self.session.post(url, data=data, headers=headers, files=files)
+                    response = self.session.post(url, data=data, headers=headers, files=files, timeout=10)
                 else:
-                    response = self.session.post(url, json=data, headers=headers)
+                    response = self.session.post(url, json=data, headers=headers, timeout=10)
             elif method.upper() == "PUT":
-                response = self.session.put(url, json=data, headers=headers)
+                response = self.session.put(url, json=data, headers=headers, timeout=10)
             elif method.upper() == "DELETE":
-                response = self.session.delete(url, headers=headers)
+                response = self.session.delete(url, headers=headers, timeout=10)
             else:
                 raise ValueError(f"Unsupported method: {method}")
             
+            print(f"Response: {response.status_code}")
             return response
         except Exception as e:
             print(f"Request failed: {method} {url} - {str(e)}")
