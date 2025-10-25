@@ -152,6 +152,11 @@ async def process_finder_job_async(job_id: str):
         logger.error(f"Job {job_id} not found")
         return
     
+    # Check if job was cancelled
+    if job['status'] == 'cancelled':
+        logger.info(f"Job {job_id} is cancelled, skipping processing")
+        return
+    
     # Get user's proxy preference
     user = await db.users.find_one({"id": job['user_id']}, {"_id": 0})
     use_proxy = user.get('use_proxy', False) if user else False
@@ -170,8 +175,23 @@ async def process_finder_job_async(job_id: str):
         results = []
         total = len(reader)
         total_credits_used = 0
+        credits_reserved = job.get('credits_reserved', 0)
         
         for i, row in enumerate(reader, start=1):
+            # Check if job was cancelled during processing
+            current_job = await db.finder_jobs.find_one({"id": job_id}, {"_id": 0, "status": 1})
+            if current_job and current_job.get('status') == 'cancelled':
+                logger.info(f"Job {job_id} cancelled during processing")
+                # Refund unused reserved credits
+                unused_credits = credits_reserved - total_credits_used
+                if unused_credits > 0:
+                    await db.users.update_one(
+                        {"id": job['user_id']},
+                        {"$inc": {"credits": unused_credits}}
+                    )
+                    logger.info(f"Refunded {unused_credits} unused credits to user {job['user_id']}")
+                return
+            
             first_name = row.get('first_name', '').strip()
             last_name = row.get('last_name', '').strip()
             domain = row.get('domain', '').strip()
@@ -182,16 +202,51 @@ async def process_finder_job_async(job_id: str):
                     "found": False,
                     "email": None,
                     "pattern": None,
-                    "status": "invalid_input"
+                    "status": "invalid_input",
+                    "attempts": 0
                 }
                 results.append(result)
+                continue
+            
+            # Check if user has enough credits for additional attempts
+            current_user = await db.users.find_one({"id": job['user_id']}, {"_id": 0, "credits": 1})
+            available_credits = current_user.get('credits', 0) if current_user else 0
+            
+            # If we've used all reserved credits and need more
+            if total_credits_used >= credits_reserved and available_credits < 1:
+                # Not enough credits, mark remaining as failed
+                result = {
+                    **row,
+                    "found": False,
+                    "email": None,
+                    "pattern": None,
+                    "status": "insufficient_credits",
+                    "attempts": 0
+                }
+                results.append(result)
+                logger.warning(f"Insufficient credits for finder job {job_id} at row {i}")
                 continue
             
             finder_result = await find_email(first_name, last_name, domain, use_proxy=use_proxy)
             result = {**row, **finder_result}
             results.append(result)
             
-            total_credits_used += finder_result.get('attempts', 1)
+            credits_for_this = finder_result.get('attempts', 1)
+            total_credits_used += credits_for_this
+            
+            # If we exceed reserved credits, deduct additional from user account
+            if total_credits_used > credits_reserved:
+                additional_credits = total_credits_used - credits_reserved
+                deduct_result = await db.users.update_one(
+                    {"id": job['user_id'], "credits": {"$gte": additional_credits}},
+                    {"$inc": {"credits": -additional_credits}}
+                )
+                if deduct_result.modified_count > 0:
+                    credits_reserved = total_credits_used  # Update reserved to match used
+                    await db.finder_jobs.update_one(
+                        {"id": job_id},
+                        {"$set": {"credits_reserved": credits_reserved}}
+                    )
             
             # Update progress
             progress = int((i / total) * 100)
@@ -200,11 +255,15 @@ async def process_finder_job_async(job_id: str):
                 {"$set": {"progress": progress}}
             )
         
-        # Deduct credits
-        await db.users.update_one(
-            {"id": job['user_id']},
-            {"$inc": {"credits": -total_credits_used}}
-        )
+        # Handle credit reconciliation
+        # If we used less than reserved, refund the difference
+        if total_credits_used < credits_reserved:
+            refund_credits = credits_reserved - total_credits_used
+            await db.users.update_one(
+                {"id": job['user_id']},
+                {"$inc": {"credits": refund_credits}}
+            )
+            logger.info(f"Refunded {refund_credits} unused credits to user {job['user_id']}")
         
         # Update job with results
         await db.finder_jobs.update_one(
@@ -214,15 +273,26 @@ async def process_finder_job_async(job_id: str):
                     "status": "completed",
                     "progress": 100,
                     "result_data": results,
+                    "credits_used": total_credits_used,
                     "completed_at": datetime.now(timezone.utc).isoformat()
                 }
             }
         )
         
-        logger.info(f"Finder job {job_id} completed successfully")
+        logger.info(f"Finder job {job_id} completed successfully, {total_credits_used} credits used")
         
     except Exception as e:
         logger.error(f"Error processing finder job {job_id}: {str(e)}")
+        
+        # Refund all reserved credits on failure
+        credits_reserved = job.get('credits_reserved', 0)
+        if credits_reserved > 0:
+            await db.users.update_one(
+                {"id": job['user_id']},
+                {"$inc": {"credits": credits_reserved}}
+            )
+            logger.info(f"Refunded {credits_reserved} credits to user {job['user_id']} due to job failure")
+        
         await db.finder_jobs.update_one(
             {"id": job_id},
             {"$set": {"status": "failed", "progress": 0}}
