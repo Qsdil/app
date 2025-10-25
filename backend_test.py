@@ -63,6 +63,8 @@ class EmailVerifierTester:
                 raise ValueError(f"Unsupported method: {method}")
             
             print(f"Response: {response.status_code}")
+            if hasattr(response, 'text'):
+                print(f"Response text: {response.text[:200]}")
             return response
         except Exception as e:
             print(f"Request failed: {method} {url} - {str(e)}")
