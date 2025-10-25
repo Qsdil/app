@@ -884,34 +884,72 @@ async def download_verification_results(job_id: str, filter_type: str = "all", u
 # Single Email Finder
 @api_router.post("/finder/single")
 async def find_single_email(first_name: str, last_name: str, domain: str, user: dict = Depends(get_current_user)):
-    if user['credits'] < 1:
-        raise HTTPException(status_code=400, detail="Insufficient credits")
+    # Validate inputs
+    if not first_name or not first_name.strip():
+        raise HTTPException(status_code=400, detail="First name is required")
+    if not last_name or not last_name.strip():
+        raise HTTPException(status_code=400, detail="Last name is required")
+    if not domain or not domain.strip():
+        raise HTTPException(status_code=400, detail="Domain is required")
+    
+    first_name = first_name.strip()
+    last_name = last_name.strip()
+    domain = domain.strip()
+    
+    # Check user has sufficient credits (finder can use multiple credits)
+    current_user = await db.users.find_one({"id": user['id']}, {"_id": 0, "credits": 1})
+    if not current_user or current_user.get('credits', 0) < 1:
+        raise HTTPException(
+            status_code=402,
+            detail="Insufficient credits. Email finder requires at least 1 credit."
+        )
     
     from email_finder import find_email
     
     use_proxy = user.get('use_proxy', False)
-    result = await find_email(first_name, last_name, domain, use_proxy=use_proxy)
     
-    # Deduct credits based on attempts
-    credits_used = result.get('attempts', 1)
-    await db.users.update_one({"id": user['id']}, {"$inc": {"credits": -credits_used}})
-    
-    # Save successful pattern
-    if result.get('found'):
-        await db.ledger.insert_one({
-            "id": str(uuid.uuid4()),
-            "user_id": user['id'],
-            "email": result['email'],
-            "domain": domain,
-            "pattern": result['pattern'],
-            "verified": True,
-            "is_free_mail": result.get('is_free_mail', False),
-            "is_catch_all": result.get('is_catch_all', False),
-            "provider": result.get('provider'),
-            "created_at": datetime.now(timezone.utc).isoformat()
-        })
-    
-    return result
+    try:
+        result = await find_email(first_name, last_name, domain, use_proxy=use_proxy)
+        
+        # Deduct credits based on attempts atomically
+        credits_used = max(1, result.get('attempts', 1))  # Minimum 1 credit
+        
+        # Validate user still has enough credits
+        deduct_result = await db.users.update_one(
+            {"id": user['id'], "credits": {"$gte": credits_used}},
+            {"$inc": {"credits": -credits_used}}
+        )
+        
+        if deduct_result.modified_count == 0:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Insufficient credits. This search used {credits_used} credits."
+            )
+        
+        # Save successful pattern
+        if result.get('found'):
+            await db.ledger.insert_one({
+                "id": str(uuid.uuid4()),
+                "user_id": user['id'],
+                "email": result['email'],
+                "domain": domain,
+                "pattern": result['pattern'],
+                "verified": True,
+                "is_free_mail": result.get('is_free_mail', False),
+                "is_catch_all": result.get('is_catch_all', False),
+                "provider": result.get('provider'),
+                "created_at": datetime.now(timezone.utc).isoformat()
+            })
+        
+        logger.info(f"Email finder completed for user {user['id']}, used {credits_used} credits")
+        
+        return result
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Email finder error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Email finder failed")
 
 # Bulk Email Finder
 @api_router.post("/finder/bulk")
