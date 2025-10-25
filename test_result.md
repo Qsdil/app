@@ -276,11 +276,11 @@ backend:
 
   - task: "Worker Credit Handling - Bulk Jobs"
     implemented: true
-    working: "NA"
+    working: false
     file: "/app/backend/worker.py"
-    stuck_count: 0
+    stuck_count: 1
     priority: "high"
-    needs_retesting: true
+    needs_retesting: false
     status_history:
       - working: "NA"
         agent: "main"
@@ -291,6 +291,15 @@ backend:
           - Check for cancellation during processing
           - Proper credit reconciliation for finder jobs
           - Handle insufficient credits mid-job gracefully
+      - working: false
+        agent: "testing"
+        comment: |
+          ❌ ISSUE FOUND: Worker integration failing - bulk jobs cannot be created.
+          - Bulk verification returns 500 "Failed to create verification job"
+          - RQ queue.enqueue() calls likely failing
+          - Worker.py may have missing dependencies or Redis connection issues
+          - Credit reservation logic works but job processing fails
+          REQUIRES FIX: Check worker.py, RQ/Redis setup, and background job processing
 
   - task: "Error Messages & Status Codes"
     implemented: true
