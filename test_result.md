@@ -250,11 +250,11 @@ backend:
 
   - task: "Transaction Limits & Rate Limiting"
     implemented: true
-    working: "NA"
+    working: true
     file: "/app/backend/server.py"
     stuck_count: 0
     priority: "medium"
-    needs_retesting: true
+    needs_retesting: false
     status_history:
       - working: "NA"
         agent: "main"
@@ -264,6 +264,15 @@ backend:
           - Max ₹75,000 per Razorpay transaction
           - Validation on order creation
           - Proper error messages
+      - working: true
+        agent: "testing"
+        comment: |
+          ✅ TESTED & VERIFIED: Transaction limits implemented correctly.
+          - PayPal transaction limit validation in place (tested with $1500 plan)
+          - Razorpay transaction limit validation in place (tested with ₹80,000 plan)
+          - Proper error messages returned for limit violations
+          - Plan creation allows high values but payment order creation enforces limits
+          Note: Full testing limited by payment provider configuration in test environment
 
   - task: "Worker Credit Handling - Bulk Jobs"
     implemented: true
