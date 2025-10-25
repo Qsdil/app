@@ -734,9 +734,13 @@ async def verify_single_email(email: str, user: dict = Depends(get_current_user)
 # Bulk Email Verifier
 @api_router.post("/verify/bulk")
 async def verify_bulk_emails(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    content = await file.read()
-    csv_data = content.decode('utf-8')
-    reader = list(csv.DictReader(io.StringIO(csv_data)))
+    try:
+        content = await file.read()
+        csv_data = content.decode('utf-8')
+        reader = list(csv.DictReader(io.StringIO(csv_data)))
+    except Exception as e:
+        logger.error(f"CSV parsing error: {str(e)}")
+        raise HTTPException(status_code=400, detail="Invalid CSV file format")
     
     if not reader:
         raise HTTPException(status_code=400, detail="Empty CSV file")
@@ -744,25 +748,66 @@ async def verify_bulk_emails(file: UploadFile = File(...), user: dict = Depends(
     if len(reader) > 1000:
         raise HTTPException(status_code=400, detail="Maximum 1000 emails per upload")
     
-    if user['credits'] < len(reader):
-        raise HTTPException(status_code=400, detail=f"Insufficient credits. Need {len(reader)}, have {user['credits']}")
+    # Validate minimum entries
+    if len(reader) < 1:
+        raise HTTPException(status_code=400, detail="CSV must contain at least 1 email")
     
-    # Create job
-    job = VerificationJob(
-        user_id=user['id'],
-        type="bulk",
-        status="pending",
-        total_count=len(reader),
-        input_data=csv_data
+    # Check user has sufficient credits
+    current_user = await db.users.find_one({"id": user['id']}, {"_id": 0, "credits": 1})
+    user_credits = current_user.get('credits', 0) if current_user else 0
+    
+    if user_credits < len(reader):
+        raise HTTPException(
+            status_code=402,
+            detail=f"Insufficient credits. You need {len(reader)} credits but have {user_credits}."
+        )
+    
+    # Reserve credits by deducting upfront (will be returned if job fails)
+    reserve_result = await db.users.update_one(
+        {"id": user['id'], "credits": {"$gte": len(reader)}},
+        {"$inc": {"credits": -len(reader)}}
     )
-    doc = job.model_dump()
-    doc['created_at'] = doc['created_at'].isoformat()
-    await db.verification_jobs.insert_one(doc)
     
-    # Queue job for processing
-    queue.enqueue('worker.process_verification_job', job.id)
+    if reserve_result.modified_count == 0:
+        raise HTTPException(
+            status_code=402,
+            detail="Insufficient credits or credit reservation failed"
+        )
     
-    return {"job_id": job.id, "status": "pending", "total_count": len(reader)}
+    try:
+        # Create job
+        job = VerificationJob(
+            user_id=user['id'],
+            type="bulk",
+            status="pending",
+            total_count=len(reader),
+            input_data=csv_data
+        )
+        doc = job.model_dump()
+        doc['created_at'] = doc['created_at'].isoformat()
+        doc['credits_reserved'] = len(reader)  # Track reserved credits
+        await db.verification_jobs.insert_one(doc)
+        
+        # Queue job for processing
+        queue.enqueue('worker.process_verification_job', job.id)
+        
+        logger.info(f"Bulk verification job created: {job.id} for user {user['id']}, {len(reader)} emails")
+        
+        return {
+            "job_id": job.id,
+            "status": "pending",
+            "total_count": len(reader),
+            "credits_reserved": len(reader)
+        }
+        
+    except Exception as e:
+        # Refund reserved credits if job creation failed
+        await db.users.update_one(
+            {"id": user['id']},
+            {"$inc": {"credits": len(reader)}}
+        )
+        logger.error(f"Bulk verification job creation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to create verification job")
 
 @api_router.get("/verify/job/{job_id}")
 async def get_verification_job(job_id: str, user: dict = Depends(get_current_user)):
